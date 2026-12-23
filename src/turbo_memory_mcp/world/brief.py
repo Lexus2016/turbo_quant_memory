@@ -53,9 +53,21 @@ def _one_line(text: str, limit: int | None = None) -> str:
     return line if limit is None or len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
+def dated_text(content: Mapping[str, Any]) -> str:
+    """Since when a rule holds and what held before; empty for a rule without a date.
+
+    Never shortened: without it a rule would be applied to work dated before the change.
+    """
+
+    if not content["effective_from"]:
+        return ""
+    before = "".join(f"; dated before {item['until']}: {item['then']}" for item in content["earlier"])
+    return f" [for work dated from {content['effective_from']}{before}]"
+
+
 def _rule_line(element: Mapping[str, Any], detail: int) -> str:
     content = element["content"]
-    line = f"- {element['key']}: WHEN {content['when']} THEN {content['then']}"
+    line = f"- {element['key']}: WHEN {content['when']} THEN {content['then']}{dated_text(content)}"
     if detail == FULL:
         line += f" WHY {content['why']}"
     if content["exceptions"]:
@@ -285,4 +297,4 @@ def _more_corrections(count: int) -> str:
     return f"{count} more corrections wait: read consolidation_queue before you start."
 
 
-__all__ = ["RUN_COMMAND", "build_brief", "rank", "unlearned_corrections", "usable"]
+__all__ = ["RUN_COMMAND", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]

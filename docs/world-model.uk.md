@@ -20,13 +20,14 @@
 
 | Вид | Вміст | Статуси |
 | :--- | :--- | :--- |
-| `rule` | `when`, `then`, `why`, `exceptions[]`, `acceptance` | `hypothesis` → `confirmed` → `contradicted` → `retired` |
+| `rule` | `when`, `then`, `why`, `exceptions[]`, `acceptance`, `effective_from`, `earlier[]` | `hypothesis` → `confirmed` → `contradicted` → `retired` |
 | `map_node` | `node_type` (`screen`, `command`, `api`, `file`, `service`), `purpose`, `actions[]` із `trigger`, `preconditions[]`, `expected_effect` | ті самі |
 | `procedure` | `goal`, `input_schema`, `output_schema`, `preconditions[]`, `postconditions[]`, `effects`, `secrets[]`, `timeout_s`, `rule_keys[]`, код і тести | `draft` → `verified` → `degraded` → `retired` |
 
 - Кожен елемент потребує доказу: `episode:<id>`, `note:<id>` або `file:<шлях>`.
 - Правило підтверджує лише оцінка людини або автоматичної перевірки. Думка самого агента, файл чи вебсторінка дають `hypothesis`.
 - На один вид і ключ припадає один активний елемент. Зміна створює нову версію, старі лишаються в історії.
+- Зміна, яка починає діяти з певної дати, зберігається з `effective_from`. Попередній текст сервер лишає в `earlier`, і бриф показує обидва: робота, датована до зміни, далі виконується за старим правилом.
 - Коли правило змінюється, процедури, які його виконують, повертаються в `draft` до нового тесту.
 
 ## Процедури
@@ -66,7 +67,7 @@ turbo-memory-mcp world retire <ключ>
 turbo-memory-mcp world status
 ```
 
-`world status` показує частку успіху, середню кількість токенів, застарілі та суперечливі елементи, а для кожного клієнта – скільки сесій узагалі користувалися пам'яттю.
+`world status` показує частку успіху, частку задач, виконаних процедурою, середню кількість токенів, застарілі та суперечливі елементи, а для кожного клієнта – скільки сесій узагалі користувалися пам'яттю.
 
 ## Хуки (за бажанням)
 

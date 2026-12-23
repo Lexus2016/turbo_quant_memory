@@ -510,6 +510,7 @@ def world_model_status_impl(
         judged = [item for item in episodes if is_trusted(item) and item["outcome"] != "unknown"]
         observations = [seen for item in episodes for seen in item["observations"]]
         cutoff = now() - timedelta(days=UNCONFIRMED_STALE_DAYS)
+        procedure_ids = {key for key, entry in world.read_index().items() if entry["kind"] == KIND_PROCEDURE}
 
         def brief_of(items: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
             return [{"id": element_id, "title": entry["title"], "status": entry["status"]}
@@ -533,6 +534,9 @@ def world_model_status_impl(
                 "judged_by_human_or_check": len(judged),
                 "success_rate": _share(sum(item["outcome"] == OUTCOME_SUCCESS for item in judged), len(judged)),
                 "average_usage": _average_usage(episodes),
+                "with_procedure_rate": _share(
+                    sum(any(used in procedure_ids for used in item["used_elements"]) for item in episodes), len(episodes)
+                ),
             },
             "observations": {
                 "total": len(observations),

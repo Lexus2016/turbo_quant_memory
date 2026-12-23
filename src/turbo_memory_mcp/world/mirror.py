@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from .brief import dated_text
 from .schema import KIND_MAP_NODE, KIND_RULE, TRUSTED_STATUSES
 from .store import WorldStore
 
@@ -22,7 +23,7 @@ def summary_text(element: Mapping[str, Any]) -> str:
 
     content = element["content"]
     if element["kind"] == KIND_RULE:
-        lines = [f"When {content['when']}: {content['then']}", f"Why: {content['why']}"]
+        lines = [f"When {content['when']}: {content['then']}{dated_text(content)}", f"Why: {content['why']}"]
         lines += [f"Except: {item}" for item in content["exceptions"]]
         return "\n".join([*lines, f"Check: {content['acceptance']}"])
     if element["kind"] == KIND_MAP_NODE:

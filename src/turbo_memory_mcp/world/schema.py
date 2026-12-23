@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any
 
 WORLD_FORMAT_VERSION = 1
@@ -117,7 +118,10 @@ ERROR_CODES = (
 # Fields of each kind's content. ``text`` is a required non-empty string,
 # ``texts`` a list of strings that may be empty.
 CONTENT_FIELDS: dict[str, dict[str, str]] = {
-    KIND_RULE: {"when": "text", "then": "text", "why": "text", "exceptions": "texts", "acceptance": "text"},
+    KIND_RULE: {
+        "when": "text", "then": "text", "why": "text", "exceptions": "texts", "acceptance": "text",
+        "effective_from": "date", "earlier": "earlier",
+    },
     KIND_MAP_NODE: {"node_type": "node_type", "purpose": "text", "actions": "actions"},
     KIND_PROCEDURE: {
         "goal": "text", "input_schema": "json_schema", "output_schema": "json_schema",
@@ -128,12 +132,14 @@ CONTENT_FIELDS: dict[str, dict[str, str]] = {
 }
 # Fields a caller may leave out; everything else in CONTENT_FIELDS is required.
 OPTIONAL_DEFAULTS: dict[str, dict[str, Any]] = {
-    KIND_RULE: {"exceptions": []},
+    KIND_RULE: {"exceptions": [], "effective_from": "", "earlier": []},
     KIND_MAP_NODE: {"actions": []},
     KIND_PROCEDURE: {
         "preconditions": [], "postconditions": [], "secrets": [], "timeout_s": DEFAULT_TIMEOUT_S, "rule_keys": [],
     },
 }
+# What a dated rule said before: work dated before ``until`` still follows ``then``.
+EARLIER_FIELDS = ("until", "then")
 ACTION_FIELDS: dict[str, str] = {"trigger": "text", "preconditions": "texts", "expected_effect": "text"}
 # What a procedure condition may check. ``note`` is shown to the reader and checks nothing.
 CONDITION_KINDS = ("program", "file", "input_file", "output_file", "note")
@@ -249,6 +255,20 @@ def _action(value: Any, field: str) -> dict[str, Any]:
     }
 
 
+def _date(value: Any, field: str) -> str:
+    try:
+        return date.fromisoformat(text_field(value, field)).isoformat()
+    except ValueError as exc:
+        if isinstance(exc, WorldError):
+            raise
+        raise invalid(f"{field} must be a date like 2026-08-23") from None
+
+
+def _earlier(value: Any, field: str) -> dict[str, str]:
+    item = _object(value, field, EARLIER_FIELDS)
+    return {"until": _date(item.get("until"), f"{field}.until"), "then": text_field(item.get("then"), f"{field}.then")}
+
+
 def _condition(value: Any, field: str) -> dict[str, str]:
     if isinstance(value, str):
         return {"note": text_field(value, field)}
@@ -271,6 +291,13 @@ def _field(rule: str, value: Any, name: str) -> Any:
         return node_type
     if rule == "actions":
         return [_action(item, f"{name}[{index}]") for index, item in enumerate(_list_field(value, name))]
+    if rule == "date":
+        return _date(value, name) if value != "" else ""
+    if rule == "earlier":
+        return sorted(
+            (_earlier(item, f"{name}[{index}]") for index, item in enumerate(_list_field(value, name))),
+            key=lambda item: item["until"], reverse=True,
+        )
     if rule == "json_schema":
         return _json_schema(value, name)
     if rule == "conditions":

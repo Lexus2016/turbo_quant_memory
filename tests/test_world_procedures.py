@@ -426,6 +426,7 @@ def test_a_run_is_credited_to_the_task_in_progress(shell: Shell) -> None:
     shell("run", "double", "--input", '{"n": 1}')
     seen = shell.world.store.read_episode(episode)
     assert seen["used_elements"] == [_id(shell)] and seen["observations"][0]["match"] is False
+    assert shell.world("world_model_status")["episodes"]["with_procedure_rate"] == 0.5
 
 
 def test_results_go_through_the_daemon_when_one_runs(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:

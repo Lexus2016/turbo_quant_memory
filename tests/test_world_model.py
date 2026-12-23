@@ -123,7 +123,7 @@ def test_revise_keeps_history_and_leaves_one_active_version(world: World) -> Non
     )
     assert answer["applied"][0]["version"] == 2
     now = world("get_world_element", id=element_id)["element"]
-    assert now["content"] == {**RULE, "then": "publish at 19:30"}
+    assert now["content"] == {**RULE, "then": "publish at 19:30", "effective_from": "", "earlier": []}
     assert world("get_world_element", id=element_id, version=1)["element"]["content"]["then"] == "publish at 18:00"
     assert [row["version"] for row in now["history"]] == [1, 2]
     assert len(world.store.active_elements()) == 1
@@ -138,7 +138,33 @@ def test_revise_can_restore_an_older_version(world: World) -> None:
     answer = world("update_world_model", episode_ids=[back],
                    ops=[{"op": "revise", "key": "slot", "expected_version": 2, "restore_version": 1}])
     assert answer["applied"][0]["version"] == 3
-    assert world("get_world_element", id="slot")["element"]["content"] == RULE
+    assert world("get_world_element", id="slot")["element"]["content"] == {**RULE, "effective_from": "", "earlier": []}
+
+
+def test_a_dated_change_keeps_the_old_text_for_earlier_work(world: World) -> None:
+    """Work dated on either side of a change must find its own rule, in the brief and in search."""
+    world.rule("tax", when="taxing an invoice", then="charge 9.5 percent")
+
+    def revise(version: int, **content: Any) -> dict[str, Any]:
+        episode = world.reviewed("notice")
+        return world("update_world_model", episode_ids=[episode],
+                     ops=[{"op": "revise", "key": "tax", "expected_version": version, "content": content}])
+
+    revise(1, then="charge 8.5 percent", effective_from="2026-08-01")
+    revise(2, then="charge 9.125 percent", effective_from="2026-10-01")
+    expected = ("charge 9.125 percent [for work dated from 2026-10-01; dated before 2026-10-01: charge 8.5 percent; "
+                "dated before 2026-08-01: charge 9.5 percent]")
+    for budget in (1500, 150):
+        brief = world.session(f"b{budget}")("start_task", goal="taxing an invoice", budget_tokens=budget)["brief"]
+        assert expected in brief
+    card = world("semantic_search", query="taxing an invoice", source_filter="world")["items"][0]
+    assert "8.5 percent" in json.dumps(card)
+
+    revise(3, then="charge 9.2 percent")  # no new date: the current text was wrong, so it leaves no trace in the rule
+    content = world("get_world_element", id="tax")["element"]["content"]
+    assert content["then"] == "charge 9.2 percent" and [item["until"] for item in content["earlier"]] == ["2026-10-01", "2026-08-01"]
+    assert revise(4, effective_from="next month")["code"] == "invalid_schema"
+    assert revise(4, earlier=[{"until": "2026-08-01"}])["code"] == "invalid_schema"
 
 
 def test_revise_needs_the_expected_version(world: World) -> None:

@@ -20,13 +20,14 @@ An episode without calls for 30 minutes is closed as `unknown`. Unfinished learn
 
 | Kind | Content | Statuses |
 | :--- | :--- | :--- |
-| `rule` | `when`, `then`, `why`, `exceptions[]`, `acceptance` | `hypothesis` → `confirmed` → `contradicted` → `retired` |
+| `rule` | `when`, `then`, `why`, `exceptions[]`, `acceptance`, `effective_from`, `earlier[]` | `hypothesis` → `confirmed` → `contradicted` → `retired` |
 | `map_node` | `node_type` (`screen`, `command`, `api`, `file`, `service`), `purpose`, `actions[]` with `trigger`, `preconditions[]`, `expected_effect` | the same |
 | `procedure` | `goal`, `input_schema`, `output_schema`, `preconditions[]`, `postconditions[]`, `effects`, `secrets[]`, `timeout_s`, `rule_keys[]`, code and tests | `draft` → `verified` → `degraded` → `retired` |
 
 - Every element needs evidence: `episode:<id>`, `note:<id>` or `file:<path>`.
 - Only a verdict of a person or a check confirms a rule. The agent's own opinion, a file or a web page gives a `hypothesis`.
 - One active element per kind and key. A change makes a new version; the old ones stay in the history.
+- A change that starts on a date is saved with `effective_from`. The server keeps the previous text in `earlier`, and the brief shows both: work dated before the change still follows the old rule.
 - When a rule changes, the procedures that carry it out go back to `draft` until they are tested again.
 
 ## Procedures
@@ -66,7 +67,7 @@ turbo-memory-mcp world retire <key>
 turbo-memory-mcp world status
 ```
 
-`world status` shows success rates, token averages, stale and contradicted elements, and for each client how many sessions used the memory at all.
+`world status` shows success rates, the share of tasks done with a procedure, token averages, stale and contradicted elements, and for each client how many sessions used the memory at all.
 
 ## Hooks (optional)
 

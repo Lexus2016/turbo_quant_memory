@@ -265,7 +265,10 @@ class Batch:
             if not isinstance(changes, Mapping):
                 raise invalid("content must be an object")
         # A revision names only what changes; the other fields keep their value.
-        content = validate_content(kind, {**self.content_of(element_id), **changes})
+        current = self.content_of(element_id)
+        content = validate_content(kind, {**current, **changes})
+        if kind == KIND_RULE and restore is None and "earlier" not in changes:
+            content["earlier"] = _with_replaced_text(current, content)
         self.put_version(
             kind, key, content, evidence, op="revise", status=self._knowledge_status(trusted),
             reason=reason or (f"restored version {restore}" if restore is not None else ""),
@@ -368,6 +371,18 @@ class Batch:
             except (OSError, ValueError):
                 # The graph is an aid for browsing; the evidence itself is in the committed element.
                 continue
+
+
+def _with_replaced_text(current: Mapping[str, Any], content: Mapping[str, Any]) -> list[dict[str, str]]:
+    """``earlier`` of a revised rule: a change that starts on a date leaves the old text in force before it.
+
+    Without a later date the revision is a correction: the old text was wrong and is not kept in the rule.
+    """
+
+    start = content["effective_from"]
+    if start <= current["effective_from"] or content["then"] == current["then"]:
+        return list(content["earlier"])
+    return [{"until": start, "then": current["then"]}, *content["earlier"]][:MAX_LIST_ITEMS]
 
 
 def ensure_key_is_free(batch: Batch, kind: str, key: str) -> None:

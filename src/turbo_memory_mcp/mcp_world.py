@@ -161,9 +161,10 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
         """Apply changes to the world model, all or none, and mark episode_ids as learned.
 
         Each op: {"op", "kind", "key", "content", ...}. kind: rule | map_node. key: short latin name.
-        - create: rule content {when, then, why, exceptions[], acceptance};
+        - create: rule content {when, then, why, exceptions[], acceptance, effective_from?: "YYYY-MM-DD"};
           map_node content {node_type: screen|command|api|file|service, purpose, actions[{trigger, preconditions[], expected_effect}]}
         - revise: key + expected_version + only the changed content fields (or restore_version)
+          a change that starts on a date: revise with effective_from; the old text stays in force for work dated before it
         - merge: target key + content + sources[] (+ expected_version if the target exists)
         - confirm | contradict | retire: key (+ reason)
         evidence defaults to episode_ids; else ["episode:<id>", "note:<id>", "file:<path>"].
