@@ -32,15 +32,17 @@ _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
 # Which parts of a composed secret are secrets of their own: the value decides. A name can only add secrecy,
 # never take it away, so no name can open a field that holds a key.
-_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|(?<![a-z])pw$|пароль|pass(?:es)?$", re.IGNORECASE)
+_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|(?<![A-Z])PW)$|пароль|pass(?:es)?$", re.IGNORECASE)
 _SECRET_NAME_RE = re.compile(
     r"secret|(?<!max)(?<!max_)(?<!min_)tokens?$|(?:api|access|private|auth)[-_ ]?keys?$", re.IGNORECASE
 )
 # password_changed, secret_docs: such a name says more, so a date or an address in it is what it seems.
-_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|(?<![a-z])pw|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
-# password_policy: {length: 8} is about passwords and holds none.
+_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|(?<![A-Z])PW)|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
+# password_policy: {length: 8} is about passwords and holds none. The word comes after "password" and starts
+# there: config_passwords and platform_passwords do hold them.
 _ABOUT_PASSWORDS_RE = re.compile(
-    r"polic|rule|setting|option|config|require|valid|reset|hash|encod|strength|length|expir|histor|hint|manager|field|form", re.IGNORECASE
+    r"(?i:password|passwd|passphrase|pwd|пароль|pass|pw)s?(?:.*(?:[-_. ]|(?<=[a-z0-9])(?=[A-Z])))?"
+    r"(?i:polic|rule|setting|option|config|require|valid|reset|hash|encod|strength|length|expir|histor|hint|manager|field|form)"
 )
 _DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}|\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
@@ -88,10 +90,12 @@ _JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|,(?=\s*[}\]])', re.DOTA
 _YAML_RE = re.compile(r"^[ \t]*- |:(?:[ \t]|$)", re.MULTILINE)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
 _JSON = json.JSONDecoder(strict=False)
-_LABELS = ("name", "key")
+_LABELS = ("name", "key", "parameterkey")
+_LABELLED = ("value", "parametervalue")
 _NO_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[A-Za-z])(?![uUxnrt])")  # SQL01\SQLEXPRESS
-_CONTINUED_RE = re.compile(r"\\\n[ \t]*")
+_CONTINUED_RE = re.compile(r"\\\r?\n[ \t]*")
 _BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{4,}={1,2}")
+_WRAPPED_RE = re.compile(r"\s*\n\s*")  # the base64 command breaks its lines at 76 characters
 _MOST_CONTAINERS = 100_000
 _DOTTED_RE = re.compile(r"(?:[\w-]{1,64}\.){100}")  # a.b.c = 1 is a table for every dot
 # Settings and types under a name of a password, as in password: {type: string, required: true}.
@@ -100,6 +104,9 @@ _SWITCHES = frozenset({"true", "false", "null", "none", "yes", "no", "on", "off"
 _PATH_RE = re.compile(
     r"(?:~|\.{1,2})?/?[\w.-]+(?:/[\w.-]+)*/[\w-]+\.[a-z]{1,5}|(?:~|\.{1,2})?(?:/[\w.-]+){3,}|[A-Za-z]:(?:\\[\w. -]+){2,}|[A-Z]+(?:_[A-Z]+)+"
 )
+# Under a name that promises one, any path will do: password_file: /etc/shadow, secrets_dir: /run/secrets.
+_PATH_NAME_RE = re.compile(r"(?:file|path|dir|directory|folder|location|mount)s?$", re.IGNORECASE)
+_ANY_PATH_RE = re.compile(r"(?:~|\.{1,2})?(?:/[\w.-]+)+/?|[A-Za-z]:\\[\w.\\ -]+")
 _MOST_PREPARED_CHARS = 2048
 _CLOSING = " \t\n\"',;:)]}>/"
 _DEEPEST_FIELD = 8  # texts inside texts: JSON in an .env file, a connection string in it, a URL in that
@@ -243,9 +250,10 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 continue
             containers[place] = item
         if isinstance(item, dict):
-            label = next((part for key, part in item.items() if str(key).lower() in _LABELS and isinstance(part, str)), "")
-            if label:  # {name: DB_PASSWORD, value: x}, as containers get their environment
-                waiting.extend(_field(label, part, depth, exact=exact) for key, part in item.items() if str(key).lower() == "value")
+            # {name: DB_PASSWORD, value: x}, as containers get their environment
+            labels = [part for key, part in item.items() if str(key).lower() in _LABELS and isinstance(part, str)]
+            labelled = [part for key, part in item.items() if str(key).lower() in _LABELLED]
+            waiting.extend(_field(label, part, depth, exact=exact) for label in labels for part in labelled)
             waiting.extend(
                 # passwords: {db: x} names passwords, password_policy: {length: 8} does not.
                 (part, str(key), in_password or _names_passwords(str(key), part), depth, exact)
@@ -263,6 +271,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
             seen.add((text, name, in_password, exact))
             parts += _judged(text, name, in_password, declared=declared)
             if exact and depth < _DEEPEST_FIELD and (decoded := _decoded(text)):
+                parts += _random_pieces(decoded)
                 waiting.append((decoded, name, in_password, depth + 1, True))  # a Kubernetes Secret
             if isinstance(item, str) and depth < _DEEPEST_FIELD:
                 waiting += [(inner, name, in_password, depth + 1, True) for inner in (_containers(text) if exact else [])]
@@ -282,7 +291,8 @@ def _judged(text: str, name: str, in_password: bool, *, declared: bool) -> list[
     if text.lower() in _SWITCHES:
         return []
     if in_password or _SECRET_NAME_RE.search(name):
-        kinds = (_DATE_RE, _URL_RE, _ADDRESS_RE, _ANY_ADDRESS_RE, _PATH_RE)
+        path = _PATH_RE if _PATH_NAME_RE.search(name) is None else _ANY_PATH_RE
+        kinds = (_DATE_RE, _URL_RE, _ADDRESS_RE, _ANY_ADDRESS_RE, _PATH_RE, path)
         plain = _is_ordinary(text) and any(kind.fullmatch(text) for kind in kinds)
         secret = not plain or _BARE_NAME_RE.search(name) is not None
         # A longer reading may end in the sign that closes the value: that makes no secret of a mere word.
@@ -446,6 +456,7 @@ def _unquoted(text: str) -> str:
 def _decoded(text: str) -> str:
     """What a text in base64 says, if that is a text too."""
 
+    text = _WRAPPED_RE.sub("", text)
     if _BASE64_RE.fullmatch(text) is None:
         return ""
     try:

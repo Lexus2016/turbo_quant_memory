@@ -1,6 +1,8 @@
 """Real configuration files as vault values: the password shows nowhere and what stands beside it stays usable."""
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from turbo_memory_mcp.world.secret_guard import mask, secret_parts
@@ -573,7 +575,28 @@ def test_the_password_of_a_real_file_is_masked(name: str, password: str) -> None
 
 
 # Vault values from which a password once showed, and the password.
+KEY_LINE = "Kc8Rk2vTq9XbLw3ZpYt7Hs5Nd1Mf6GjA"
+
+
+def _encoded(text: str, width: int = 0) -> str:
+    whole = base64.b64encode(text.encode()).decode()
+    return "\n".join(f"    {whole[at:at + width]}" for at in range(0, len(whole), width)) if width else whole
+
+
 REPORTED = [
+    (f"kind: Secret\ndata:\n  tls.key: {_encoded(f'-----BEGIN PRIVATE KEY-----{chr(10)}{KEY_LINE}{chr(10)}-----END PRIVATE KEY-----')}\n", KEY_LINE),
+    (f'{{"auths": {{"ghcr.io": {{"auth": "{_encoded("octocat:vR8tQz3LmX2pWn6KdY4s")}"}}}}}}', "vR8tQz3LmX2pWn6KdY4s"),
+    ("data:\n  application.yml: |\n" + _encoded("spring:\n  datasource:\n    username: shop\n    password: Summer2024\n# " + "x " * 40, 76) + "\n", "Summer2024"),
+    ("platform_passwords:\n  db: Summer2024\n", "Summer2024"),
+    ("config_passwords:\n  db: Summer2024\n", "Summer2024"),
+    ('{"platformPasswords": ["Summer2024"]}', "Summer2024"),
+    ("[platform_passwords]\ndb = Summer2024\n", "Summer2024"),
+    ('{"dbPw": "Summer2024"}', "Summer2024"),
+    ("DB_PW=Summer2024\n", "Summer2024"),
+    ("db.password=\\\r\n    Summer2024\r\ndb.port=5432\r\n", "Summer2024"),
+    ('{"name": "database login", "key": "DB_PASSWORD", "value": "Summer2024"}', "Summer2024"),
+    ('[{"ParameterKey": "DBPassword", "ParameterValue": "Summer2024"}]', "Summer2024"),
+    ("password_db: /Summer2024\n", "/Summer2024"),
     ('{"db_password_prod": {"sensitive": true, "type": "string", "value": "Summer2024"}}', 'Summer2024'),
     ('{"password2": {"value": "Summer2024"}}', 'Summer2024'),
     ('passwords_prod:\n  db: Summer2024\n', 'Summer2024'),
@@ -609,6 +632,12 @@ def test_a_reported_leak_stays_closed(value: str, password: str, declared: bool)
 
 # Vault values of which harmless words were once hidden, and those words.
 HARMLESS = [
+    ("secrets_dir: /run/secrets\n", "/run/secrets"),
+    ("password_file: /etc/shadow\n", "/etc/shadow"),
+    ('{"passwordFile": "/secrets/pw"}', "/secrets/pw"),
+    ("secret_path: /secrets\n", "/secrets"),
+    ("passwordRules:\n  charset: utf8mb4\n", "utf8mb4"),
+    ("db_password_reset_form:\n  charset: utf8mb4\n", "utf8mb4"),
     ('{"dependencies": {"react": "^18.2.0"}, "engines": {"node": ">=20.11.0"}}', 'react ^18.2.0 node >=20.11.0'),
     ('uses: actions/checkout@v4\nwith: docker/login-action@v3\n', 'actions/checkout@v4 docker/login-action@v3'),
     ('requires-python = ">=3.11"\n', '>=3.11'),
