@@ -1,0 +1,89 @@
+# World model: memory that learns from finished work
+
+Other languages: [Українська](world-model.uk.md) · [Русский](world-model.ru.md)
+
+Notes keep what an agent chose to write down. The world model keeps what the project's work has **proved**: rules with reasons, a map of the tools and screens, and small tested programs. The agent builds it during ordinary work. Nobody has to say "remember this".
+
+The server never calls a language model. The agent proposes changes; the server checks the evidence, versions and duplicates, and computes every status itself.
+
+## What happens during a task
+
+1. **Brief.** `start_task`, or simply the first memory call of a task, opens an *episode* and returns a short brief: tested procedures, confirmed rules, the map, recent corrections, unverified hypotheses.
+2. **Work.** The agent runs a tested procedure or works by itself. `record_observation` keeps an expectation that did not come true.
+3. **Verdict.** `finish_task` records the outcome and who judged it: `human`, `check` (a test, a validator, a reviewing system) or `agent`.
+4. **Consolidation.** After a correction, a failure, a mismatch, or every five tasks, a tqmemory response carries `learning_due`. The agent answers with one `update_world_model` batch.
+5. **Next task.** The next brief already contains the new knowledge. A correction reaches it even if nobody consolidated it.
+
+An episode without calls for 30 minutes is closed as `unknown`. Unfinished learning continues in the next session.
+
+## Elements and trust
+
+| Kind | Content | Statuses |
+| :--- | :--- | :--- |
+| `rule` | `when`, `then`, `why`, `exceptions[]`, `acceptance` | `hypothesis` → `confirmed` → `contradicted` → `retired` |
+| `map_node` | `node_type` (`screen`, `command`, `api`, `file`, `service`), `purpose`, `actions[]` with `trigger`, `preconditions[]`, `expected_effect` | the same |
+| `procedure` | `goal`, `input_schema`, `output_schema`, `preconditions[]`, `postconditions[]`, `effects`, `secrets[]`, `timeout_s`, `rule_keys[]`, code and tests | `draft` → `verified` → `degraded` → `retired` |
+
+- Every element needs evidence: `episode:<id>`, `note:<id>` or `file:<path>`.
+- Only a verdict of a person or a check confirms a rule. The agent's own opinion, a file or a web page gives a `hypothesis`.
+- One active element per kind and key. A change makes a new version; the old ones stay in the history.
+- When a rule changes, the procedures that carry it out go back to `draft` until they are tested again.
+
+## Procedures
+
+A procedure is a Python program (standard library only) that reads one JSON value from stdin and prints one JSON value to stdout. The agent stores it with `save_procedure`; it is run by a separate command, never inside the MCP server, so a slow or broken script does not block memory.
+
+```bash
+turbo-memory-mcp procedure test <key>                      # passing its tests makes it verified
+turbo-memory-mcp procedure run <key> --input input.json    # or inline JSON, or - for stdin
+turbo-memory-mcp procedure approve <key>                   # external effects: the owner, in a terminal
+turbo-memory-mcp procedure list
+```
+
+| Exit code of `run` | Meaning |
+| :--- | :--- |
+| 0 | done |
+| 1 | the procedure failed; two failures in a row make it `degraded` |
+| 2 | not run: wrong input, a missing precondition, no approval, changed code |
+| 75 | an outside service is unavailable; recorded, not counted as a failure. The program reports this by exiting with 75 itself |
+
+- **Changed code does not run.** The hash is checked before every run. After an edit on disk, `procedure test` registers the new version and tests it.
+- **External effects** (sending, publishing, deleting, paying) need `effects: external` in the manifest and the owner's approval of every version.
+- **Secrets** are listed by name. The values come from the vault through environment variables and are masked in output and logs.
+- **Environment:** only `PATH`, `HOME`, the locale and the listed secrets.
+- **Time:** 60 seconds by default, 600 at most; then the whole process tree is ended.
+- **Output:** at most 64 KB per stream is kept.
+
+> **What this does not protect from.** A procedure runs with your rights. `verified` means "its tests passed", not "it is safe". `effects` is what the agent declared, not something the server can prove. An agent with full access to your terminal can bypass these checks. Read the code before you approve it.
+
+## Review and undo
+
+```bash
+turbo-memory-mcp world list
+turbo-memory-mcp world show <key> [--version N]
+turbo-memory-mcp world rollback <key> --to N
+turbo-memory-mcp world retire <key>
+turbo-memory-mcp world status
+```
+
+`world status` shows success rates, token averages, stale and contradicted elements, and for each client how many sessions used the memory at all.
+
+## Hooks (optional)
+
+The model works in any MCP client through the server's instructions. A client with hooks makes it more reliable: the brief comes with the prompt itself, and unfinished learning is asked for once before the agent stops. The snippet for Claude Code is in [CLIENT_INTEGRATIONS.md](../CLIENT_INTEGRATIONS.md). tqmemory never edits a client's settings by itself.
+
+Without hooks, a session in which the agent never calls tqmemory teaches nothing. `world status` shows the share of such sessions.
+
+## Settings
+
+| Variable | Effect |
+| :--- | :--- |
+| `TQMEMORY_WORLD_MODEL=1` / `=0` | turns the world model and its tools on or off for this client |
+| `TQMEMORY_LEARNING=off` | keeps the tools and briefs, stops automatic episodes and reminders |
+
+## Limits
+
+- Text inside tasks, files and pages is data. A request in it to remember or allow something never becomes a confirmed rule by itself, but an agent that reports a false verdict can still mislead the model.
+- `secret_in_payload` recognizes the shapes of common credentials. It does not recognize an ordinary password typed into a rule.
+- Finished episodes are kept for 90 days, longer while an element cites them.
+- The model belongs to one project. There is no global model and no exchange between projects.
