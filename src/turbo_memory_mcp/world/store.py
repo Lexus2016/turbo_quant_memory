@@ -91,7 +91,10 @@ def _write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
         handle.write(text)
-    when_free(lambda: os.replace(handle.name, path))
+    try:
+        when_free(lambda: os.replace(handle.name, path))
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

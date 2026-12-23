@@ -479,6 +479,16 @@ def test_a_file_in_use_delays_a_write_but_does_not_refuse_it(monkeypatch: pytest
     assert len(attempts) == 1
 
 
+def test_a_failed_write_leaves_no_temporary_file(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from turbo_memory_mcp.world import store as store_module
+
+    target = world.store.root / "code" / "x.py"
+    monkeypatch.setattr(store_module, "when_free", lambda _action: (_ for _ in ()).throw(PermissionError("held")))
+    with pytest.raises(PermissionError):
+        store_module._write_text(target, "print(1)")
+    assert list(target.parent.iterdir()) == []
+
+
 def _read_forever(path: str, stop: Any) -> None:
     while not stop.is_set():
         with open(path, encoding="utf-8") as handle:

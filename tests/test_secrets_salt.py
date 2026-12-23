@@ -190,3 +190,27 @@ def test_new_env_vault_persists_salt_before_writing_vault(
     assert observed["salt_present_at_vault_write"] is True
     # And the vault is fully usable from a fresh instance afterwards.
     assert SecretsStore(tmp_path, PROJECT).get("k") == "v"
+
+
+def test_metadata_that_cannot_be_read_is_never_replaced_without_its_salt(tmp_path, monkeypatch):
+    """Windows can refuse a read for a moment. Taking that for "no metadata" would lock the vault for good."""
+    from turbo_memory_mcp.secrets import store as store_module
+    from turbo_memory_mcp.secrets.keyresolver import ENV_PASSPHRASE
+
+    monkeypatch.setenv(ENV_PASSPHRASE, "correct horse")
+    vault = store_module.SecretsStore(tmp_path, "proj")
+    vault.set("A", "value-one")
+    before = vault.meta_path.read_bytes()
+    real = store_module.when_free
+
+    def refuse_metadata(action):
+        if getattr(getattr(action, "func", None), "__self__", None) == vault.meta_path:
+            raise PermissionError("held by another process")
+        return real(action)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "when_free", refuse_metadata)
+        with pytest.raises(PermissionError):
+            vault.set("B", "value-two")
+    assert vault.meta_path.read_bytes() == before
+    assert vault.get("A") == "value-one"

@@ -282,7 +282,10 @@ def _as_expected(answer: Any, expected: Any, hidden: Callable[[Any], Any]) -> bo
     """
 
     if isinstance(answer, Mapping) and isinstance(expected, Mapping):
-        named = {name if name in expected else hidden(name): item for name, item in answer.items()}
+        named = {
+            name if name in expected else next((key for key in expected if _as_expected(name, key, hidden)), name): item
+            for name, item in answer.items()
+        }
         return len(named) == len(answer) and named.keys() == expected.keys() and all(
             _as_expected(item, expected[name], hidden) for name, item in named.items()
         )
@@ -295,6 +298,9 @@ def _as_expected(answer: Any, expected: Any, hidden: Callable[[Any], Any]) -> bo
     return isinstance(answer, str) and isinstance(expected, str) and _fills_masks(answer, expected, hidden)
 
 
+_MOST_TRIES = 50
+
+
 def _fills_masks(answer: str, expected: str, hidden: Callable[[Any], Any]) -> bool:
     """Whether ``answer`` is ``expected`` with a whole secret in the place of every mask."""
 
@@ -304,12 +310,18 @@ def _fills_masks(answer: str, expected: str, hidden: Callable[[Any], Any]) -> bo
     if not rest or not answer.startswith(first):
         return False
     cursor = len(first)
-    for number, text in enumerate(rest, start=1):
-        end = len(answer) - len(text) if number == len(rest) else answer.find(text, cursor + 1)
-        if end <= cursor or not answer.endswith(text, cursor, end + len(text)) or hidden(answer[cursor:end]) != MASK:
+    for text in rest[:-1]:
+        # The text after a mask may also occur in the secret itself, so look on until the gap is a whole secret.
+        end = answer.find(text, cursor + 1)
+        for _ in range(_MOST_TRIES):
+            if end < 0 or hidden(answer[cursor:end]) == MASK:
+                break
+            end = answer.find(text, end + 1)
+        if end < 0 or hidden(answer[cursor:end]) != MASK:
             return False
         cursor = end + len(text)
-    return True
+    end = len(answer) - len(rest[-1])
+    return end > cursor and answer.endswith(rest[-1]) and hidden(answer[cursor:end]) == MASK
 
 
 def _short_json(value: Any) -> str:

@@ -6,6 +6,7 @@ import base64
 import html
 import json
 import re
+import textwrap
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from html.entities import html5
 from typing import TYPE_CHECKING, Any
@@ -34,7 +35,7 @@ _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
 _URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://(.*)", re.DOTALL)
 _ADDRESS_RE = re.compile(
-    rf"[^@\s:/]+@(?:(?i:{_HOST})|localhost)|{_HOST}(?::\d+)?|[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}"
+    rf"[^@\s:/]+@(?:(?i:{_HOST})|localhost)|{_HOST}(?::\d+)?|\[?[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}(?:\]:\d+)?"
 )
 # Formats in which people get a password or a key, although every piece of it could be a word or a number:
 # Google and Apple app passwords, Safari's suggestions, bytes in hex.
@@ -43,8 +44,19 @@ _KEY_SHAPE_RE = re.compile(
     r"|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7,}"
 )
 _LOGIN_RE = re.compile(r"://([^\s/?#@:]*)(?::([^\s/?#]*))?@")
-_PAIR_RE = re.compile(r"""(?<![\w.-])([\w.-]+)[ \t]*(?:=|:[ \t])[ \t]*("[^"\n]*"|'[^'\n]*'|[^\s;&,"']+)""")
-_SEPARATORS_RE = re.compile("[-_./:, '\u2019&()]+")
+# Drivers also take a password with a raw "/", "?" or "#".
+_LOOSE_LOGIN_RE = re.compile(r"://([^\s/?#@:]*):([^\s\"']{1,500})@")
+_NAME = r"(?<![\w.-])([\w.-]+)[ \t]*"
+_PAIR_RE = re.compile(rf"""{_NAME}(?:=|:[ \t])[ \t]*(?:"([^"]*)"(?=[\s;&,]|$)|'([^']*)'(?=[\s;&,]|$)|([^\s;&,"']*))""")
+_MORE_PAIRS_RE = re.compile(r"[\s;&,\"'][\w.-]+[ \t]*(?:=|:[ \t])")
+# Where an unquoted value may end: with the line, at a semicolon, at an ampersand.
+_LONGER_VALUES = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,4096}", r"[^;\n]{1,4096}", r"[^&\s]{1,4096}"))
+_BLOCK_RE = re.compile(rf"{_NAME}:[ \t]*[|>][-+]?[ \t]*\n((?:[ \t]+[^\n]*(?:\n|$))+)")
+_COMMENT_RE = re.compile(r"[ \t]#.*")
+_DEEPEST_FIELD = 4  # JSON in an .env file, a connection string in it, a URL in that
+_BETWEEN_WORDS_RE = re.compile(r"[\s,;]+")
+_AROUND_WORDS = "@#<>()\"'!?*.:"
+_SEPARATORS_RE = re.compile("[-_./:'\u2019&()\\\\]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
 _PIECE_RE = re.compile(
     r"\d{1,12}|\d{1,8}[a-z]{0,8}|[A-Z]{1,8}v?\d{0,4}|(?![A-Z]{13})[^\W\d_]{2,20}\d{0,6}|[a-z]\d{0,4}|(?=[a-z0-9]{1,8}$)[a-z]+\d[a-z]+\d?"
@@ -152,17 +164,21 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
 
     parts: list[str] = []
     item = _json_of(value)[0]
-    waiting = [(item, "", False)] if isinstance(item, (dict, list)) else _fields(value)
+    waiting = [(item, "", False, 0)] if isinstance(item, (dict, list)) else _fields(value, 1)
+    seen = set()
     while waiting:
-        item, name, in_password = waiting.pop()
+        item, name, in_password, depth = waiting.pop()
         if isinstance(item, dict):
             waiting.extend(
-                (part, key, in_password or _PASSWORD_NAME_RE.search(key) is not None) for key, part in item.items()
+                (part, key, in_password or _PASSWORD_NAME_RE.search(key) is not None, depth) for key, part in item.items()
             )
         elif isinstance(item, list):
-            waiting.extend((part, name, in_password) for part in item)
+            waiting.extend((part, name, in_password, depth) for part in item)
         elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
             text = _valid(item if isinstance(item, str) else json.dumps(item)).strip()
+            if (text, name, in_password) in seen:
+                continue
+            seen.add((text, name, in_password))
             if in_password or _SECRET_NAME_RE.search(name):
                 plain = _DATE_RE.fullmatch(text) or (_URL_RE.fullmatch(text) and _is_ordinary(text))
                 secret = not plain or _BARE_NAME_RE.search(name) is not None
@@ -172,32 +188,67 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 least = _MIN_VAULT_CHARS
             if secret and len(text) >= least:
                 parts.append(text)
-            if isinstance(item, str):
+            if isinstance(item, str) and depth < _DEEPEST_FIELD:
                 inner = _json_container(text)
-                waiting.extend(_logins(text) if inner is None else [(inner, name, in_password)])
+                waiting.extend(_fields(text, depth + 1) if inner is None else [(inner, name, in_password, depth + 1)])
     return list(dict.fromkeys(parts))
 
 
-def _fields(text: str) -> list[tuple[Any, str, bool]]:
+# A value, its name, whether that or a name above it says "password", and how many texts it was taken out of.
+_Field = tuple[Any, str, bool, int]
+
+
+def _fields(text: str, depth: int) -> list[_Field]:
     """The named values of a text such as ``host=db password=x``, an .env file or the query of a URL."""
 
-    fields = _logins(text)
+    fields = _logins(text, depth)
+    for block in _BLOCK_RE.finditer(text):
+        fields.append(_field(block.group(1), textwrap.dedent(block.group(2)), depth))
     for match in _PAIR_RE.finditer(text):
-        name, item = match.group(1), match.group(2)
-        if item[0] == item[-1] and item[0] in "\"'":
-            item = item[1:-1]
-        fields.append((item, name, _PASSWORD_NAME_RE.search(name) is not None))
+        name, double, single, short = match.groups()
+        if short is None:
+            fields.append(_field(name, double if single is None else single, depth))
+            continue
+        # Nothing says where an unquoted value ends, so take every reading that does not run into the next pair.
+        named = _PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name)
+        readings = {short}
+        for pattern in _LONGER_VALUES:
+            longer = pattern.match(text, match.start(4))
+            if longer is None:
+                continue
+            line = longer.group().strip()
+            reading = _COMMENT_RE.sub("", line).strip()
+            more = _MORE_PAIRS_RE.search(line) is not None
+            if not more:
+                quoted = len(reading) > 1 and reading[0] == reading[-1] and reading[0] in "\"'"
+                readings.add(reading[1:-1] if quoted else reading)
+            if named and (more or reading != line):
+                # A password such as "x&y=z #1" only looks like more pairs or a comment: keep it whole as well.
+                fields.append(_field(name, line, _DEEPEST_FIELD))
+        whole, *pieces = sorted(readings, key=len, reverse=True)
+        fields.append(_field(name, whole, depth))
+        fields.extend((piece, "", False, depth) for piece in pieces)  # the first word of a passphrase is just a word
     return fields
 
 
-def _logins(text: str) -> list[tuple[Any, str, bool]]:
+def _field(name: str, item: str, depth: int) -> _Field:
+    return item, name, _PASSWORD_NAME_RE.search(name) is not None, depth
+
+
+def _logins(text: str, depth: int) -> list[_Field]:
     """User names and passwords of the URLs in a text, as they are written and decoded."""
 
-    return [
-        (form, "password" if number == 2 else "", number == 2)
-        for match in _LOGIN_RE.finditer(text) for number in (1, 2) if match.group(number)
-        for form in {match.group(number), unquote(match.group(number))}
-    ]
+    fields: list[_Field] = []
+    for match in _LOGIN_RE.finditer(text):
+        user, password = match.group(1), match.group(2) or ""
+        fields += [(form, "", False, depth) for form in {user, unquote(user)}]
+        fields += [_field("password", form, depth) for form in {password, unquote(password)}]
+    for match in _LOOSE_LOGIN_RE.finditer(text):
+        password = match.group(2)
+        if any(char in password for char in "/?#"):
+            # Drivers disagree whether the first or the last "@" ends it.
+            fields += [_field("password", form, depth) for form in {password, password.partition("@")[0]}]
+    return fields
 
 
 def _json_container(text: str) -> Any:
@@ -221,7 +272,9 @@ def _is_ordinary(text: str) -> bool:
         # A webhook carries its key in the path, a link one in the query: every piece must be ordinary.
         # That leaves out "user:password@host" too, which is neither a name nor an address.
         return all(_is_ordinary(piece) for piece in re.split(r"[/?&=#]+", unquote(address.group(1))) if piece)
-    text = text[1:] if text[:1] in ("@", "#") else text  # @studio, #deployments
+    words = [word.strip(_AROUND_WORDS) for word in _BETWEEN_WORDS_RE.split(text)]
+    if words != [text]:  # Studio <no-reply@studio.example>, Hello, world!
+        return all(_is_ordinary(word) for word in words if word)
     return all(_PIECE_RE.fullmatch(piece) and not _looks_random(piece, 3.5) for piece in _SEPARATORS_RE.split(text) if piece)
 
 
@@ -356,7 +409,7 @@ def masked_answer(text: str, secrets: Sequence[str]) -> tuple[Any, Any]:
     given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
     for value in secrets:
         plain = plain_secrets([value])
-        if not any(char in form for form in plain for char in ",:[]{}"):
+        if not any(char in form for form in plain for char in ",:[]{}\""):
             continue  # what separates two values of the answer is not in this secret
         if not any(form in view for form in plain) and not any(form in text for form in secret_forms(value)):
             continue

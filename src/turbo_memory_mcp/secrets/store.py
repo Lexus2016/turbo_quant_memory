@@ -303,11 +303,11 @@ class SecretsStore:
         )
 
     def _read_meta_or_empty(self) -> dict:
-        if not self.meta_path.exists():
-            return {}
+        # A file that cannot be read must not pass for an empty one: writing it
+        # back without its salt would lock the vault for good.
         try:
-            return json.loads(self.meta_path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+            return json.loads(when_free(partial(self.meta_path.read_text, encoding="utf-8")))
+        except (FileNotFoundError, ValueError):
             return {}
 
     def _salt_from_meta(self) -> bytes | None:
