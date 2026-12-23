@@ -224,7 +224,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
 
     from .world import runner
-    from .world.secret_guard import MASK, mask_json, spans_nodes, vault_values
+    from .world.secret_guard import masked_answer, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -244,20 +244,20 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
         return RUN_FAILED, outcome.failure, None, outcome
     if outcome.stdout_truncated:
         return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
+    values = [*secrets.values(), *known]
     try:
-        decoded = json.loads(outcome.raw_stdout)  # masking first could break the JSON
-        values = [*secrets.values(), *known]
-        output = mask_json(decoded, values)
-        if spans_nodes(output, values):
-            return RUN_FAILED, "the output holds a secret in a form that cannot be masked", None, replace(outcome, stdout=MASK)
-        if output != decoded:
-            outcome = replace(outcome, stdout=json.dumps(output, ensure_ascii=False))
+        decoded, output = masked_answer(outcome.raw_stdout, values)
     except (ValueError, RecursionError):
         return RUN_FAILED, f"stdout is not one JSON value: {outcome.stdout[:200]!r}", None, outcome
-    problem = schema_error(content["output_schema"], output)
+    if output != decoded:
+        outcome = replace(outcome, stdout=json.dumps(output, ensure_ascii=False))
+    # The checks see what the program really answered: hiding a secret must not look like a mistake of the procedure.
+    problem = schema_error(content["output_schema"], decoded)
     if problem is not None:
+        if output != decoded:
+            problem = "details are hidden, because the output holds a secret"
         return RUN_FAILED, f"the output does not fit output_schema: {problem}", output, outcome
-    problem = _unmet(content["postconditions"], given=given, produced=output)
+    problem = _unmet(content["postconditions"], given=given, produced=decoded)
     if problem is not None:
         return RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
     return RUN_OK, "", output, outcome

@@ -520,6 +520,21 @@ def test_a_merge_accepts_what_is_known_about_older_times(world: World) -> None:
     assert refused["code"] == "invalid_schema" and "until='2020-01-01'" in refused["conflicts"][0]["hint"]
     assert merge({"until": "2026-10-01", "then": "A and B2"}, {"until": "2020-01-01", "then": "B2"})["status"] == "ok"
 
+    create("e", effective_from="2018-06-01")
+    create("f", effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "then": "F"}])
+    for since, status in (("2025-01-01", "error"), ("2018-06-01", "ok")):
+        content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "since": since, "then": "E and F"}]}
+        answer = world("update_world_model", episode_ids=[world.reviewed("one")],
+                       ops=[{"op": "merge", "kind": "rule", "key": "g", "sources": ["e", "f"], "content": content}])
+        assert answer["status"] == status
+
+    for key in ("h", "i"):
+        create(key, effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "since": "2020-01-01", "then": "H"}])
+    content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "since": "2025-01-01", "then": "H"}]}
+    answer = world("update_world_model", episode_ids=[world.reviewed("one")],
+                   ops=[{"op": "merge", "kind": "rule", "key": "j", "sources": ["h", "i"], "content": content}])
+    assert "2020-01-01" in answer["conflicts"][0]["hint"]  # five known years would be lost
+
     create("c", effective_from="2026-11-01")
     answer = world("update_world_model", episode_ids=[world.reviewed("two")],
                    ops=[{"op": "merge", "kind": "rule", "key": "d", "sources": ["c"],

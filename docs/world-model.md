@@ -57,7 +57,7 @@ turbo-memory-mcp procedure list
 - **A clear division.** In the brief, rules that a runnable procedure applies are only named; the others are given in full, for the agent to watch. When a rule is saved that a procedure of the same work leaves out, the server says so.
 - **Changed code does not run.** The hash is checked before every run. After an edit on disk, `procedure test` registers the new version and tests it.
 - **External effects** (sending, publishing, deleting, paying) need `effects: external` in the manifest and the owner's approval of every version.
-- **Secrets** are listed by name. The values come from the vault through environment variables and are masked in output and logs, like the other values of the vault, except short ones, ordinary words and everything while the vault is locked.
+- **Secrets** are listed by name. The values come from the vault through environment variables and are masked in output and logs, like the other values of the vault, except short ones, ordinary words and everything while the vault is locked. For a secret that is JSON, such as a key file, its keys, passwords and tokens count as secrets of their own. If a secret shows in an answer but cannot be cut out, the whole answer becomes `***`; masking never counts as a failure of the procedure.
 - **Environment:** only `PATH`, `HOME`, the locale and the listed secrets.
 - **Time:** 60 seconds by default, 600 at most; then the whole process tree is ended.
 - **Output:** at most 64 KB per stream is kept.

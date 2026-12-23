@@ -1307,9 +1307,9 @@ def test_output_does_not_replace_a_read_only_file(shell: Shell) -> None:
 def test_long_secrets_do_not_slow_down_cut_output() -> None:
     secrets = [f"{number}/+=" * 900 for number in range(5)]
     capture = type("Capture", (), {"truncated": True, "kept": b"x" * 60_000 + secrets[2][:1500].encode()})()
-    began = time.monotonic()
+    began = time.process_time()
     text = runner._stream_text(capture, secrets, killed=False)
-    assert text == "x" * 60_000 and time.monotonic() - began < 2
+    assert text == "x" * 60_000 and time.process_time() - began < 2
 
 
 def test_answers_for_agents_take_one_line_and_people_get_indents(
@@ -1441,14 +1441,14 @@ def test_a_cut_anywhere_in_an_escaped_secret_leaves_no_part_of_it(secret: str, f
 @pytest.mark.parametrize("flood", ["\\" * 65_535 + "z", "\\" * 65_536, "%25" * 21_800, "&" * 65_536, "&" + "a" * 65_000, "\\u00" * 16_000])
 def test_no_output_makes_masking_slow(flood: str) -> None:
     capture = type("Capture", (), {"truncated": True, "kept": flood.encode()})()
-    began = time.monotonic()
+    began = time.process_time()
     runner._stream_text(capture, [ODD_SECRET, QUOTED_SECRET], killed=False)
-    assert time.monotonic() - began < 3
+    assert time.process_time() - began < 3
 
 
 @pytest.mark.parametrize(("secret", "answer", "shown"), [
     (ODD_SECRET, json.dumps({"result": json.dumps({"t": ODD_SECRET}).replace("'", r"\u0027")}), json.dumps({"t": runner.MASK})),
-    ("nSecret-1x9'k", json.dumps({"result": "line\nSecret-1x9'k"}), "line\nSecret-1x9'k"),  # the n belongs to the line break
+    ("nSecret-1x9'k", json.dumps({"result": "line\nSecret-1x9'k"}), "line***"),  # an escaped n and a line break look alike
 ])
 def test_masking_cannot_make_a_good_answer_invalid(shell: Shell, secret: str, answer: str, shown: str) -> None:
     shell.world("set_secret", name="API_KEY", value=secret)
@@ -1472,6 +1472,13 @@ KEY_FILE = json.dumps({"type": "account", "private_key": "MIIEvQ-made-up-0123456
     ("48291305.77", "print(json.dumps({'n': float(secret)}))", {"n": "***"}),
     (KEY_FILE, "print(secret)", "***"),
     (KEY_FILE, "print(json.dumps({'key': json.loads(secret), 'text': secret}))", {"key": "***", "text": "***"}),
+    (KEY_FILE, "print(json.dumps([json.loads(secret)['private_key'], 5]))", ["***", 5]),
+    (KEY_FILE, "print(json.dumps(json.loads(secret), indent=3), file=__import__('sys').stderr); raise SystemExit(1)", None),
+    (KEY_FILE, "raise RuntimeError(json.loads(secret))", None),
+    (KEY_FILE, "print(json.dumps(json.loads(secret), indent=3)); raise SystemExit(1)", None),
+    ('"username": "svc-reports",\n"password": "Qm7-made-up-91x"', "print('{' + secret + '}')", None),
+    ('"username": "svc-reports",\n"password": "Qm7-made-up-91x"', "print(json.dumps([json.loads('{' + secret + '}')]))", None),
+    ("50.450100,30.523400", "print('{\"home\": [' + secret + '], \"text\": \"' + secret + '\"}')", "***"),
     ('"quoted-secret-1"', "print(json.dumps({'a': json.loads(secret)}))", {"a": "***"}),
     ('"user-1", "pass-2"', "print('[' + secret + ']')", None),
     ('"user-1","pass-2"', "print(json.dumps({'k': json.loads('[' + secret + ']')}))", None),
@@ -1489,17 +1496,56 @@ def test_a_secret_that_is_not_a_plain_text_is_masked_too(
     printed = capsys.readouterr().out
     if shown is not None:
         assert json.dumps(shown) in json.loads(printed)["tests"][0]["detail"]
-    parts = [secret, "MIIEvQ", "user-1", "pass-2", "quoted-secret", "9876543210", "4829130577", "48291305.77"]
+    parts = [secret, "50.4501, 30.5234", "Qm7-made-up", "MIIEvQ", "user-1", "pass-2", "quoted-secret", "9876543210", "4829130577", "48291305.77"]
     for text in (printed, *(path.read_text(encoding="utf-8") for path in shell.world.store.root.rglob("*") if path.is_file())):
         assert not any(part in text for part in parts), text[:600]
+
+
+def test_masking_does_not_count_against_a_procedure(shell: Shell) -> None:
+    shell.world("set_secret", name="CHAT", value="-1009876543210")
+    Path("chat.txt").write_text("-1009876543210", encoding="utf-8")
+    shell.save(code="import json, sys\nn = json.load(sys.stdin)['n']\nprint(json.dumps({'chat': n if n == 1 else int(open('chat.txt').read())}))\n",
+               output_schema={"type": "object", "properties": {"chat": {"type": "integer"}}},
+               tests=[{"input": {"n": 1}, "expected_output": {"chat": 1}}])
+    for _ in range(3):
+        code, answer = shell("run", "double", "--input", '{"n": 2}')
+        assert code == 0 and answer["output"] == {"chat": runner.MASK}
+    assert shell.status() == "verified"
+
+    shell.save(expected_version=1, code="print('{\"chat\": ' + open('chat.txt').read() + '}')\n", output_schema={"properties": {"chat": {"type": "string"}}},
+               tests=[{"input": {"n": 1}, "expected_output": 1}])
+    code, report = shell("test", "double")
+    assert code == 1 and "hidden" in report["tests"][0]["detail"] and "9876543210" not in json.dumps(report)
+
+
+def test_a_declared_secret_is_masked_even_when_it_is_short(shell: Shell) -> None:
+    shell.world("set_secret", name="PIN", value="482913")
+    shell.save(code="import json, os\nprint(json.dumps({'pin': int(os.environ['PIN']), 'n': 7}))\n", output_schema={}, secrets=["PIN"],
+               tests=[{"input": {"n": 1}, "expected_output": 1}])
+    assert '{"pin": "***", "n": 7}' in shell("test", "double")[1]["tests"][0]["detail"]
+
+
+def test_only_the_secret_fields_of_a_key_file_are_secrets(shell: Shell) -> None:
+    key = {"type": "service_account", "project_id": "demo-project-7781", "private_key": "MIIEvQ-made-up-0123456789",
+           "client_email": "robot@demo-project-7781.example", "token_uri": "https://oauth2.example.com/token"}
+    shell.world("set_secret", name="GKEY", value=json.dumps(key, indent=2))
+    assert shell.world("start_task", goal="deploy demo-project-7781 through https://oauth2.example.com/token")["status"] == "ok"
+    for text in ("use MIIEvQ-made-up-0123456789", json.dumps(key), str(key)):
+        assert shell.world("start_task", goal=text)["code"] == "secret_in_payload"
+
+
+def test_a_long_run_of_backslashes_in_a_payload_is_checked_quickly(shell: Shell) -> None:
+    began = time.process_time()
+    shell.world("start_task", goal="\\" * 64_000)
+    assert time.process_time() - began < 3
 
 
 def test_many_secrets_do_not_slow_down_masking() -> None:
     secrets = [f"p{number}'ss+w0rd&{number * 7919}" for number in range(60)]
     capture = type("Capture", (), {"truncated": True, "kept": (r"line \u0041 &amp; %20 text " * 2500).encode()})()
-    began = time.monotonic()
+    began = time.process_time()
     runner._stream_text(capture, secrets, killed=False)
-    assert time.monotonic() - began < 4
+    assert time.process_time() - began < 4
 
 
 def test_what_only_looks_like_an_escape_stays() -> None:

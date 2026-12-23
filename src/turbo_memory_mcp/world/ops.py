@@ -329,6 +329,16 @@ class Batch:
         periods = merged.get("earlier", [])
         named = {merged.get("effective_from"), *(item["until"] for item in periods)}
         since = periods[-1].get("since", "") if periods else ""
+        named.add(since)
+        limits = set()  # first days on which the merged rules are known
+        for element_id in element_ids:
+            content = self.content_of(element_id)
+            limits.add(content["earlier"][-1].get("since") if content.get("earlier") else content.get("effective_from"))
+        if since and any(limits) and since not in limits:
+            raise invalid(
+                f"since={since} is not the first day of any merged rule",
+                f"Use one of {', '.join(sorted(day for day in limits if day))}, or effective_from='' to drop all dates.",
+            )
         for element_id in element_ids:
             content = self.content_of(element_id)
             dates = {content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))}

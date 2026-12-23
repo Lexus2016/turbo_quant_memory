@@ -23,8 +23,9 @@ _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 # character in UTF-8), an octal code, a numeric or named HTML reference. Any other run of backslashes is a match too.
 _ESCAPE_LAYERS = 6
 _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
-_LINE_ESCAPE_RE = re.compile(r"\\+[nrt]")
-_STRUCTURE_RE = re.compile(r"[\[\]{},:\"]")
+_LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
+# Names of the fields of a JSON secret that hold the secret itself; an address such as token_uri does not.
+_SECRET_NAME_RE = re.compile(r"(?i)(?:key|token|secret|pass|pwd|credential|auth|private|cookie|session)(?!.*ur[il]$)")
 _HEX = "[0-9a-fA-F]"
 _ANY_ESCAPE_RE = re.compile(
     rf"\\+u([dD][89abAB]{_HEX}{{2}})\\+u([dD][c-fC-F]{_HEX}{{2}})"
@@ -81,6 +82,47 @@ def _encoded(value: str) -> set[str]:
             whole = (offset + len(raw)) * 8 // 6
             forms.add(shifted[-(-offset * 8 // 6):whole])
     return forms
+
+
+def _json_of(value: str) -> tuple[Any, bool]:
+    """A secret that is JSON, or a piece of it such as ``"user": "a", "password": "b"``; the flag marks a piece."""
+
+    for text, piece in ((value, False), (f"{{{value}}}", True), (f"[{value}]", True)):
+        try:
+            return json.loads(text), piece
+        except (ValueError, RecursionError):
+            continue
+    return None, False
+
+
+def _layouts(value: str) -> list[str]:
+    """How a program may write a JSON secret after reading it: other spacing, order of names, Python's own notation."""
+
+    item, piece = _json_of(value)
+    if not isinstance(item, (dict, list)):
+        return []
+    texts = [repr(item)]
+    for indent, separators in ((None, None), (None, (",", ":")), (2, None), (4, None)):
+        for ordered in (False, True):
+            texts.append(json.dumps(item, ensure_ascii=False, indent=indent, separators=separators, sort_keys=ordered))
+    return [text[1:-1].strip() if piece else text for text in texts]
+
+
+def _named_parts(value: str) -> list[str]:
+    """The passwords, keys and tokens inside a JSON secret. Each is a secret of its own; the rest is not."""
+
+    parts, waiting = [], [_json_of(value)[0]]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, list):
+            waiting.extend(item)
+        elif isinstance(item, dict):
+            waiting.extend(item.values())
+            parts += [
+                part for name, part in item.items()
+                if isinstance(part, str) and _SECRET_NAME_RE.search(name) and len(part.strip()) >= _least_length(part.strip())
+            ]
+    return parts
 
 
 def secret_forms(value: str) -> set[str]:
@@ -158,7 +200,12 @@ def _undone(match: re.Match[str]) -> str | None:
 def plain_secrets(secrets: Iterable[str]) -> list[str]:
     """What to look for in a ``plain_view``, longest first."""
 
-    views = {form for value in secrets if value.strip() for form in (plain_view(value.strip())[0], *_encoded(value.strip()))}
+    views: set[str] = set()
+    for value in secrets:
+        if value.strip():
+            texts = [text.strip() for text in (value, *_named_parts(value))]
+            views.update(plain_view(text)[0] for text in (*texts, *_layouts(value)))
+            views.update(form for text in texts for form in _encoded(text))
     return sorted((view for view in views if len(view) >= _MIN_FORM_CHARS), key=len, reverse=True)
 
 
@@ -172,32 +219,27 @@ def mask_json(value: Any, secrets: Iterable[str]) -> Any:
     """Mask decoded JSON: names, texts, numbers, and any part that is itself a secret stored as JSON."""
 
     values = list(secrets)
-    return _mask_node(value, *_wanted(values), _parsed(values))
+    parsed = [item for item, piece in map(_json_of, values) if not piece and item is not None and not isinstance(item, bool)]
+    return _mask_node(value, *_wanted(values), parsed)
 
 
-def _parsed(secrets: Iterable[str]) -> list[Any]:
-    """Secrets that are JSON themselves: a number, a quoted text, a key file."""
+def masked_answer(text: str, secrets: Iterable[str]) -> tuple[Any, Any]:
+    """Decode a program's answer; returns it as it is and masked.
 
-    found = []
-    for value in secrets:
-        try:
-            item = json.loads(value)
-        except (ValueError, RecursionError):
-            continue
-        if item is not None and not isinstance(item, bool):
-            found.append(item)
-    return found
+    A secret that shows in ``text`` more often than in single values of the
+    answer reaches over several of them and cannot be cut out. The whole answer
+    is masked then.
+    """
 
-
-def spans_nodes(value: Any, secrets: Iterable[str]) -> bool:
-    """Whether masked JSON still shows a secret when it is written out: one that reaches over several values."""
-
-    across = [secret for secret in secrets if _STRUCTURE_RE.search(secret)]
-    if not across:
-        return False
-    wanted = _wanted(across)
-    texts = (json.dumps(value, ensure_ascii=False), json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-    return any(_replace(text, *wanted) != text for text in texts)
+    values = list(secrets)
+    decoded = json.loads(text)
+    masked = mask_json(decoded, values)
+    if mask(text, values) != text:
+        given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
+        for value in values:
+            if mask(text, [value]).count(MASK) - given > json.dumps(mask_json(decoded, [value])).count(MASK) - plainly:
+                return decoded, MASK
+    return decoded, masked
 
 
 def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
@@ -208,7 +250,7 @@ def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
 def _replace(text: str, forms: Sequence[str], plain: Sequence[str]) -> str:
     for form in forms:
         text = text.replace(form, MASK)
-    if _ANY_ESCAPE_RE.search(text) is None:
+    if _ANY_ESCAPE_RE.search(text) is None and not any(secret in text.translate(_SAME_CHARS) for secret in plain):
         return text
     view, spans = plain_view(text)
     for secret in plain:
@@ -304,4 +346,4 @@ def _least_length(value: str) -> int:
     return _MIN_VAULT_CHARS
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "plain_secrets", "plain_view", "secret_forms", "spans_nodes", "vault_values"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "masked_answer", "plain_secrets", "plain_view", "secret_forms", "vault_values"]
