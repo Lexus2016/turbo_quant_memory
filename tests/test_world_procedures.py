@@ -477,3 +477,25 @@ def test_unknown_procedures_and_bad_input_are_refused(shell: Shell) -> None:
     assert "JSON" in shell("run", "double", "--input", "{broken")[1]["message"]
     assert "cannot read" in shell("run", "double", "--input", "absent.json")[1]["message"]
     assert procedure_cli.EXIT_REFUSED == 2
+
+
+def test_the_owner_reviews_rolls_back_and_retires(shell: Shell, capsys: pytest.CaptureFixture[str]) -> None:
+    world = shell.world
+    world.rule()
+    world("update_world_model", episode_ids=[world.reviewed("moved")],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "publish at 19:30"}}])
+
+    def run(*argv: str) -> tuple[int, dict[str, Any]]:
+        capsys.readouterr()
+        code = main(["world", *argv])
+        return code, json.loads(capsys.readouterr().out)
+
+    assert run("list")[1]["elements"][0]["title"] == "slot: publish at 19:30"
+    assert run("show", "slot", "--version", "1")[1]["content"]["then"] == "publish at 18:00"
+    assert run("rollback", "slot", "--to", "9")[1]["code"] == "not_found"
+    code, answer = run("rollback", "slot", "--to", "1")
+    assert code == 0 and (answer["applied"][0]["version"], answer["applied"][0]["status"]) == (3, "confirmed")
+    assert "publish at 18:00" in world.session("s2")("start_task", goal="publish")["brief"]
+    assert run("retire", "slot")[0] == 0
+    assert run("list")[1]["elements"] == [] and len(run("list", "--all")[1]["elements"]) == 1
+    assert run("status")[1]["elements"] == {"rule": {"retired": 1}}

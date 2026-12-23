@@ -266,8 +266,10 @@ def build_parser() -> argparse.ArgumentParser:
     files_restore_parser.set_defaults(handler=_handle_files_restore)
 
     from .procedure_cli import add_parser as add_procedure_parser
+    from .world_cli import add_parser as add_world_parser
 
     add_procedure_parser(subparsers)
+    add_world_parser(subparsers)
     return parser
 
 
