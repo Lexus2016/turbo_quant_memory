@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
 ### Added
 - World model, on by default (`TQMEMORY_WORLD_MODEL=0` turns it off for a client, `TQMEMORY_LEARNING=off` keeps the tools but stops automatic episodes and reminders): the agent turns reviewed work into confirmed rules, map nodes and tested procedures, and gets them back in a short brief at the start of a task. Eight new MCP tools, `source_filter="world"` in search, world checks in `lint_knowledge_base`. Dated rules keep their earlier text for earlier work. See `docs/world-model.md`.
 - Projects with existing notes profit at once: the brief of a task includes up to five earlier notes about it (45-70 ms on a base of ten thousand notes), and the agent distills a few of them into rules as it works.
