@@ -1824,6 +1824,34 @@ def test_a_long_secret_is_masked_below_several_escapes_and_soon() -> None:
     assert time.process_time() - began < 8
 
 
+@pytest.mark.parametrize("form", ["svc:%s", "db.example.com:5432:app:svc:%s", "curl -u svc:%s https://x.example", "svc|%s", "svc/%s@db", "mysql -p%s"])
+def test_a_password_with_signs_is_found_behind_a_login(form: str) -> None:
+    for password in ("Rt!8vQz2$mXk9%Lp4^Wd", "Zp4Rk8vWq2Tn6Yx1Bm5H", "Summer!Rain$2024x"):
+        assert _shown(form % password, password) == "= *** = db.example.com", password
+
+
+@pytest.mark.parametrize("value", [
+    'data:\n  app.json: |\n    {"passwords": ["Summer2024"]}\n', "data:\n  app.yaml: |\n    db:\n      passwords:\n        - Summer2024\n",
+    'data:\n  app.toml: |\n    [passwords]\n    db = "Summer2024"\n', 'CFG={"passwords":["Summer2024"]}\nB=1', 'API={"tokens":["Summer2024","b"]}',
+    'CFG={"passwords":{"db":"Summer2024"}}', '// settings\n{ "passwords": ["Summer2024"] }', '\n{ // c\n "passwords": ["Summer2024"]}',
+    '/* a */ // b\n{\n  "password": {"value": "Summer2024"},\n}',
+])
+def test_a_format_inside_another_is_read_by_its_parser(value: str) -> None:
+    assert _shown(value, "Summer2024") == "= *** = db.example.com"
+
+
+def test_what_a_name_only_mentions_stays_visible() -> None:
+    policy = "password_policy:\n  enabled: true\n  charset: utf8mb4\npasswords:\n  rotate: true\n"
+    assert secret_parts(policy, declared=True) == []
+    assert secret_parts('{"password_policy": {"charset": "utf8mb4"}}', declared=True) == []
+    assert secret_parts("secrets:\n  db_password:\n    file: ./secrets/db.txt\n", declared=True) == []
+
+
+def test_a_value_that_a_parser_chokes_on_breaks_nothing() -> None:
+    for value in ("modulus = 0x" + "f" * 5_000, 'a: "\\UFFFFFFFF"'):
+        assert _shown(f"{value}\nPASSWORD={PART}", PART) == "= *** = db.example.com"
+
+
 def test_the_quote_that_closes_a_word_makes_no_secret_of_it() -> None:
     assert secret_parts("say 'x password=sunshine'", declared=False) == []
 
@@ -1944,10 +1972,12 @@ def test_the_password_of_a_connection_url_shows_nowhere(shell: Shell) -> None:
 @pytest.mark.parametrize("value", ["a=" * 32_000, "://a:" * 13_000, "://" + "a:" * 32_000, "{" * 60_000, 'a="' * 7_000, "a: " * 21_000,
                                    "a=b;" * 16_000, "token=b&" * 8_000, "a: |\n x\n" * 8_000, "x " * 32_000, json.dumps(["a=b;c=d"] * 6_000),
                                    'a="\\"' * 13_000, "a='b " * 13_000, "a={" * 21_000, "a={}" * 16_000, "a={x}y" * 10_000, 'a="' + '"' * 60_000,
-                                   "{a: " * 15_000, "[" * 60_000, '{"a": /* ' * 6_000, 'a="""' * 12_000, "\n".join(f"k{n}: value {n}" for n in range(4_000))],
+                                   "{a: " * 15_000, "[" * 60_000, '{"a": /* ' * 6_000, 'a="""' * 12_000, "\n".join(f"k{n}: value {n}" for n in range(4_000)),
+                                   '{"' + '\\"' * 32_000, " " * 60_000 + "x", "a." * 32_000 + "a = 1", "a={[" * 16_000],
                          ids=["pairs", "urls", "colons", "braces", "quotes", "yaml", "options", "queries", "blocks", "words", "json",
                               "escapes", "open", "nested", "empty", "groups", "doubled",
-                              "flow", "lists", "comments", "triple", "yaml-valid"])
+                              "flow", "lists", "comments", "triple", "yaml-valid",
+                              "json-open", "spaces", "dots", "json-bare"])
 def test_no_vault_value_makes_the_search_for_parts_slow(value: str) -> None:
     began = time.process_time()
     secret_parts(value, declared=True)
