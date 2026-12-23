@@ -36,6 +36,10 @@ _SECTIONS = (
 # what to do is worth more than why, and the rest is one get_world_element away.
 FULL, WITHOUT_WHY, ESSENTIAL = range(3)
 _SHORTENED = {WITHOUT_WHY: "WHY is left out", ESSENTIAL: "WHY and CHECK are left out"}
+_NOTES_HEADER = (
+    "EARLIER NOTES ON THIS (unverified, may be outdated; full text: hydrate(id, scope)). If this task proves one right "
+    "or wrong, save it as a rule:"
+)
 _OVERFLOW_HEADER = "NOT SHOWN (get_world_element):"
 # What an overflowing brief keeps free for the list of what it left out.
 _OVERFLOW_SHARE = 0.2
@@ -287,6 +291,23 @@ def build_brief(
     return text, given
 
 
+def append_notes(text: str, lines: Sequence[tuple[str, str]], budget_tokens: int) -> tuple[str, list[str]]:
+    """Add earlier notes in the room the model left free; returns the text and the ids shown.
+
+    They come last because nobody verified them. What does not fit is still in search.
+    """
+
+    shown: list[str] = []
+    whole = f"{text}\n{_NOTES_HEADER}"
+    for note_id, line in lines:
+        longer = f"{whole}\n{line}"
+        if estimate_tokens(longer) > budget_tokens:
+            continue
+        whole = longer
+        shown.append(note_id)
+    return (whole, shown) if shown else (text, [])
+
+
 def _by_section(lines: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {name: [] for name, _ in _SECTIONS}
     for section, line in lines:
@@ -298,4 +319,4 @@ def _more_corrections(count: int) -> str:
     return f"{count} more corrections wait: read consolidation_queue before you start."
 
 
-__all__ = ["RUN_COMMAND", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]
+__all__ = ["RUN_COMMAND", "append_notes", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]

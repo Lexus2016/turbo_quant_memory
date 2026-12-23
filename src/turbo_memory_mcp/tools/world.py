@@ -16,6 +16,7 @@ from ..dispatch_common import _sync_with_warning, build_runtime_context
 from ..index_sync import _sync_world_change
 from ..world import procedures
 from ..world.brief import RUN_COMMAND
+from ..world.earlier_notes import related_notes
 from ..world.episodes import (
     GOAL_EXPLICIT,
     GOAL_FROM_PROMPT,
@@ -124,6 +125,7 @@ def start_task_impl(
         kind = text_field(task_type, "task_type", required=False).lower()
         budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
         ensure_no_secrets([str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
+        notes = related_notes(world, text)  # searched before the lock: other sessions must not wait for it
         with world.lock():
             world.read_index()  # a damaged model is refused here, before an episode is opened
             if purge_is_due(world):
@@ -149,7 +151,7 @@ def start_task_impl(
                     goal_source=GOAL_FROM_PROMPT if hook else GOAL_EXPLICIT, session=session,
                 )
             brief, facts = compose_brief(
-                world, queue, session, goal=text, task_type=kind, budget_tokens=budget, full=bool(full),
+                world, queue, session, goal=text, task_type=kind, budget_tokens=budget, full=bool(full), notes=notes,
             )
             first = procedure_request(world, session, kind) if context.get("learning", True) else None
             world.write_episode(episode)

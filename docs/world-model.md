@@ -16,6 +16,12 @@ The server never calls a language model. The agent proposes changes; the server 
 
 An episode without calls for 30 minutes is closed as `unknown`. Unfinished learning continues in the next session.
 
+## Projects that already have notes
+
+An existing base helps from the first task after the upgrade. `start_task` adds up to five earlier notes about the task to the brief, from the project and from global memory, marked as unverified. This reads only the search index: 45-70 ms on a project with ten thousand notes.
+
+The notes then become rules little by little. After a finished task, at most once per five tasks, the agent gets a few notes about that work and turns what still holds into rules with `evidence: note:<id>`. Such a rule is a `hypothesis` until a person or a check confirms it. A note is offered twice at most. Nothing is converted in bulk and nothing runs in the background: that would need a language model and would spend your tokens without asking.
+
 ## Elements and trust
 
 | Kind | Content | Statuses |
@@ -44,7 +50,7 @@ turbo-memory-mcp procedure list
 | Exit code of `run` | Meaning |
 | :--- | :--- |
 | 0 | done |
-| 1 | the procedure failed; two failures in a row make it `degraded` |
+| 1 | the procedure failed; two failures in a row, or one failed `procedure test`, make it `degraded` |
 | 2 | not run: wrong input, a missing precondition, no approval, changed code |
 | 75 | an outside service is unavailable; recorded, not counted as a failure. The program reports this by exiting with 75 itself |
 

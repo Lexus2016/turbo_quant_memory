@@ -8,7 +8,8 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .brief import RUN_COMMAND, build_brief, rank, unlearned_corrections
+from .brief import RUN_COMMAND, append_notes, build_brief, rank, unlearned_corrections
+from .earlier_notes import note_lines, notes_to_learn, related_notes
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
@@ -22,6 +23,7 @@ from .schema import (
     LEARNING_MAX_EPISODES,
     LEARNING_MAX_TOKENS,
     LEARNING_MIN_CALL_GAP,
+    NOTES_EVERY_TASKS,
     OUTCOME_SUCCESS,
     PROCEDURE_ASKS,
     REPEATS_FOR_PROCEDURE,
@@ -228,7 +230,7 @@ def relevance_scores(world: WorldStore, goal: str) -> dict[str, float]:
 
 def compose_brief(
     world: WorldStore, queue: Mapping[str, Mapping[str, Any]], session: dict[str, Any], *,
-    goal: str, task_type: str, budget_tokens: int, full: bool,
+    goal: str, task_type: str, budget_tokens: int, full: bool, notes: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, int]:
     """The brief for a task, leaving out what this session already has. Records what was given in ``session``.
 
@@ -244,9 +246,10 @@ def compose_brief(
         fresh, corrections, budget_tokens=budget_tokens, already_given=len(ranked) - len(fresh), unrelated=unrelated,
     )
     marks = {element["id"]: _state_mark(element) for element in fresh}
-    given.update({shown_id: marks.get(shown_id, "seen") for shown_id in shown})
+    text, noted = append_notes(text, note_lines(notes, given), budget_tokens)
+    given.update({shown_id: marks.get(shown_id, "seen") for shown_id in [*shown, *noted]})
     session["given"] = given
-    return text, len(fresh) + len(corrections)
+    return text, len(fresh) + len(corrections) + len(noted)
 
 
 def _state_mark(element: Mapping[str, Any]) -> str:
@@ -269,6 +272,8 @@ def attach(
         return result
     carries = isinstance(result, str) or (isinstance(result, dict) and "hookSpecificOutput" not in result)
     block: dict[str, Any] = {}
+    # Searched before the lock is taken: other sessions must not wait for it.
+    notes = _notes_after(world, result, context) if learning and tool == "finish_task" else []
     # A short wait: the result is ready, and whoever hangs on the lock must not hold it back.
     with world.lock(timeout=_ATTACH_LOCK_SECONDS):
         session = begin_call(world, context)
@@ -286,6 +291,11 @@ def attach(
                 block.update(episode_id=episode["id"], brief=text)
         if learning and carries and tool in (TASK_TOOLS | REMINDER_TOOLS):
             _add_reminder(world, queue, session, block)
+            if notes and "learning_due" not in block:
+                offer = notes_to_learn(world, notes)
+                if offer is not None:
+                    block["notes_to_learn"] = offer
+                    session["notes_asked_at"] = session["episodes"]
         world.write_queue(queue)
         world.write_session(session)
     if not block:
@@ -293,6 +303,18 @@ def attach(
     if isinstance(result, str):
         return f"{result}\n\n{render_block(block)}"
     return {**result, "learning": block}
+
+
+def _notes_after(world: WorldStore, result: Any, context: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Earlier notes about the task that was just finished, once per NOTES_EVERY_TASKS tasks of a session."""
+
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return []
+    session = world.read_session(str(context["session"]))
+    asked_at = session.get("notes_asked_at")
+    if asked_at is not None and int(session["episodes"]) - int(asked_at) < NOTES_EVERY_TASKS:
+        return []
+    return related_notes(world, str(world.read_episode(str(result["episode_id"]))["goal"]))
 
 
 def _add_reminder(

@@ -92,6 +92,13 @@ LEARNING_MAX_TOKENS = 800
 LEARNING_MIN_CALL_GAP = 5
 REPEATS_FOR_PROCEDURE = 3
 PROCEDURE_ASKS = 2
+# Notes written before or beside the model. On indexes of 15 and 23 thousand rows, notes about the task
+# scored 0.33-0.6 and unrelated ones at most 0.26.
+RELATED_NOTE_SCORE = 0.33
+NOTES_IN_BRIEF = 5
+NOTES_TO_LEARN = 5
+NOTES_EVERY_TASKS = 5
+NOTE_OFFERS = 2
 FAILURES_TO_DEGRADE = 2
 DEFAULT_TIMEOUT_S = 60
 MAX_TIMEOUT_S = 600

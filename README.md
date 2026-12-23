@@ -164,6 +164,7 @@ The agent keeps what the project's work has proved: confirmed rules with their r
 * **Evidence first.** Only a person's or an automatic check's verdict confirms a rule. The agent's own opinion stays a hypothesis.
 * **Changes in time.** A rule that changes on a date keeps its earlier text for work dated before it.
 * **Procedures.** Repeated steps become a program that runs only after its tests pass, and again only while its code is unchanged. It runs with your rights: "tested" does not mean "safe".
+* **Your old notes count.** The first task after an upgrade already gets the earlier notes about it, and they turn into rules as you work.
 * **Your control.** `turbo-memory-mcp world list | show | rollback | retire`.
 
 On by default; `TQMEMORY_WORLD_MODEL=0` in the server's environment turns it off. Details and limits: [docs/world-model.md](docs/world-model.md).

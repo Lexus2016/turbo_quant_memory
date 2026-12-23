@@ -9,6 +9,7 @@ Layout under ``<storage_root>/projects/<project_id>/world/``::
     runs/<id>.json                 masked output of the latest run of a procedure
     episodes/<episode_id>.json     one task: evidence, not knowledge
     sessions/<session_id>.json     per-session counters of the learning loop
+    note_offers.json               how often earlier notes were offered for distillation
     queue.json                     derived: open episodes and those awaiting learning
 
 A batch writes its new version files first and then replaces ``index.json``
@@ -383,6 +384,18 @@ class WorldStore:
 
     def write_queue(self, queue: Mapping[str, Any]) -> None:
         _write_json(self.queue_path, {"open": queue["open"], "pending": queue["pending"]})
+
+    def read_note_offers(self) -> dict[str, dict[str, Any]]:
+        """How often each earlier note was offered for distillation. Losing it only repeats an offer."""
+
+        try:
+            offers = _read_json(self.root / "note_offers.json")
+        except (OSError, ValueError):
+            offers = None
+        return offers or {}
+
+    def write_note_offers(self, offers: Mapping[str, Any]) -> None:
+        _write_json(self.root / "note_offers.json", offers)
 
     def purge_expired(self) -> int:
         """Delete closed episodes past retention unless an element cites them, and old sessions. Caller holds the lock."""
