@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from world_helpers import World, world_fixture  # noqa: F401
+from world_helpers import RULE, World, world_fixture  # noqa: F401
 
 from turbo_memory_mcp import mcp_world, procedure_cli
 from turbo_memory_mcp.cli import main
@@ -852,18 +852,69 @@ def test_a_new_version_starts_its_own_record(shell: Shell) -> None:
     assert "import json" not in json.dumps(element)  # the source is not carried through a session that only runs it
 
 
-def test_a_crowded_brief_puts_rules_that_a_procedure_applies_last(shell: Shell) -> None:
+@pytest.mark.parametrize("budget", [250, 500, 1500])
+def test_the_brief_divides_the_work_between_the_procedure_and_the_agent(shell: Shell, budget: int) -> None:
     world = shell.world
     keys = [f"applied-{number}" for number in range(8)]
     for key in keys:
-        world.rule(key, then="do something quite specific and rather long to say " * 2)
+        world.rule(key, then="do something quite specific and rather long to say " * 2, why="a long story")
     world.rule("by-hand", then="ask the editor by hand")
     shell.save(rule_keys=keys)
     shell("test", "double")
-    brief = world.session("s2")("start_task", goal="double a number", budget_tokens=500)["brief"]
-    assert "ask the editor by hand" in brief
-    assert "NOT SHOWN, the procedures above apply them" in brief and f"APPLIES {', '.join(keys)}" in brief
-    assert estimate_tokens(brief) <= 500
+    brief = world.session("s2")("start_task", goal="double a number", budget_tokens=budget)["brief"]
+    assert estimate_tokens(brief) <= budget
+    assert "a long story" not in brief and "applied-0: WHEN" not in brief
+    if budget >= 500:
+        assert "THAT NO PROCEDURE APPLIES" in brief and "THEN ask the editor by hand" in brief
+        assert "APPLIED BY THE PROCEDURES ABOVE" in brief and f"APPLIES {', '.join(keys)}" in brief
+    if budget == 250:
+        later = world.session("s2")("start_task", goal="double a number")["brief"]
+        assert all(f"- {key}: " in later or f" {key}: " in later for key in keys)  # cut then, so named now
+    if budget == 1500:
+        assert all(brief.count(f" {key}: ") == 1 for key in keys)
+
+
+def test_a_rule_gets_its_text_back_when_its_procedure_stops_working(shell: Shell) -> None:
+    world = shell.world
+    world.rule()
+    Path("mode").write_text("ok")
+    shell.save(code=FLAKY, rule_keys=["slot"])
+    shell("test", "double")
+    reader = world.session("s2")
+    assert "WHEN publishing to TikTok" not in reader("start_task", goal="publish to TikTok")["brief"]
+    assert "APPLIED BY" not in reader("start_task", goal="publish to TikTok")["brief"]  # named once is enough
+    Path("mode").write_text("fail")
+    shell("test", "double")
+    assert "WHEN publishing to TikTok" in reader("start_task", goal="publish to TikTok")["brief"]
+
+
+def test_rules_of_an_unapproved_procedure_stay_in_full(shell: Shell) -> None:
+    shell.world.rule()
+    shell.save(rule_keys=["slot"], effects="external")
+    brief = shell.world.session("s2")("start_task", goal="publish to TikTok")["brief"]
+    assert "WHEN publishing to TikTok" in brief and "APPLIED BY" not in brief
+
+
+def test_rules_that_a_procedure_leaves_out_are_reported_while_learning(shell: Shell) -> None:
+    world = shell.world
+
+    def learn(key: str, task_type: str, source: str = "human") -> dict[str, Any]:
+        episode = world.reviewed("x", task_type=task_type, source=source)
+        return dict(world("update_world_model", episode_ids=[episode],
+                          ops=[{"op": "create", "kind": "rule", "key": key, "content": RULE}]))
+
+    learn("first", "doubling")
+    learn("second", "doubling")
+    learn("guess", "doubling", source="agent")
+    learn("elsewhere", "billing")
+    evidence = [f"episode:{world.reviewed('ok', outcome='success', task_type='doubling')}"]
+    saved = shell.save(rule_keys=["first"], evidence=evidence)
+    assert saved["rules_left_out"]["keys"] == ["second"]
+    told = learn("third", "doubling")["procedures_without_these_rules"]
+    assert told["procedures"] == [{"key": "double", "version": 1, "rules": ["third"]}] and "save_procedure" in told["hint"]
+    assert "procedures_without_these_rules" not in learn("other", "billing")
+    whole = shell.save(expected_version=1, rule_keys=["first", "second", "third"], evidence=evidence)
+    assert "rules_left_out" not in whole
 
 
 def test_the_first_run_of_a_new_version_tests_it(shell: Shell) -> None:

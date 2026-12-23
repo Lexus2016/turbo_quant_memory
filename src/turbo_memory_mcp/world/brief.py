@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from .command import cli_command
@@ -36,7 +36,11 @@ _TITLES = {
 }
 
 
-def _title(section: str) -> str:
+def _title(section: str, *, divided: bool) -> str:
+    """``divided``: procedures apply some of the rules, so the listed ones are the agent's own part of the work."""
+
+    if section == "rules" and divided:
+        return "RULES (confirmed) THAT NO PROCEDURE APPLIES: watch for these cases yourself"
     if section != "procedures":
         return _TITLES[section]
     return (
@@ -55,7 +59,7 @@ _NOTES_HEADER = (
     "or wrong, save it as a rule:"
 )
 _OVERFLOW_HEADER = "NOT SHOWN (get_world_element):"
-_APPLIED_HEADER = "NOT SHOWN, the procedures above apply them (read one only to do its work by hand):"
+_APPLIED_HEADER = "APPLIED BY THE PROCEDURES ABOVE (already in their results; do not read or check them by hand):"
 # What an overflowing brief keeps free for the list of what it left out.
 _OVERFLOW_SHARE = 0.2
 _RELEVANT_SCORE = 0.25
@@ -223,9 +227,24 @@ def rank(
     return [item[4] for item in ranked], unrelated
 
 
+def applied_rules(elements: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """Keys of the rules that a procedure which can run now carries out."""
+
+    return frozenset(
+        rule_key for element in elements
+        if element["kind"] == KIND_PROCEDURE and (element["status"] == VERIFIED or is_untested(element))
+        and (element["content"]["effects"] != EFFECTS_EXTERNAL or element.get("approval") is not None)
+        for rule_key in element["content"]["rule_keys"]
+    )
+
+
+def is_applied(element: Mapping[str, Any], applied: Collection[str]) -> bool:
+    return element["kind"] == KIND_RULE and element["status"] == CONFIRMED and element["key"] in applied
+
+
 def build_brief(
     elements: Sequence[dict[str, Any]], corrections: Sequence[Mapping[str, Any]], *,
-    budget_tokens: int, already_given: int = 0, unrelated: int = 0,
+    budget_tokens: int, already_given: int = 0, unrelated: int = 0, applied: Collection[str] = (),
 ) -> tuple[str, list[str]]:
     """Render the brief within ``budget_tokens``; returns it with the ids of what it shows in full.
 
@@ -233,6 +252,8 @@ def build_brief(
     sections keep the order the specification sets, but corrections claim their
     room first: they are the newest knowledge and nothing in the model repeats
     them. Whatever does not fit is named or counted, never dropped in silence.
+    Rules in ``applied`` are named only: a procedure carries them out, and a
+    full list of them invites doing its work again by hand.
     """
 
     notes: list[str] = []
@@ -241,19 +262,16 @@ def build_brief(
     if unrelated:
         notes.append(f"{unrelated} elements of other task types: semantic_search(source_filter='world').")
 
-    applied = {
-        rule_key for element in elements if element["kind"] == KIND_PROCEDURE and element["status"] == VERIFIED
-        for rule_key in element["content"]["rule_keys"]
-    }
-
-    def is_applied(element: Mapping[str, Any]) -> bool:
-        return element["kind"] == KIND_RULE and element["key"] in applied
+    covered = [element for element in elements if is_applied(element, applied)]
+    elements = [element for element in elements if not is_applied(element, applied)]
+    covered_ids = [element["id"] for element in covered]
+    listing = [_APPLIED_HEADER, *(_overflow_line(element) for element in covered)] if covered else []
 
     def render(shown: Mapping[str, Sequence[str]], overflow: Sequence[str], extra: Sequence[str] = ()) -> str:
         parts = [_HEADER]
         for name in _SECTIONS:
             if shown[name]:
-                parts.extend([_title(name), *shown[name]])
+                parts.extend([_title(name, divided=bool(applied)), *shown[name]])
         parts.extend(overflow)
         return "\n".join([*parts, *notes, *extra])
 
@@ -268,9 +286,9 @@ def build_brief(
         extra = [_more_corrections(hidden)] if hidden else []
         if detail != FULL:
             extra.append(f"To save room {_SHORTENED[detail]}: get_world_element has them.")
-        text = render(whole, [], extra)
+        text = render(whole, listing, extra)
         if fits(text):
-            return text, [*(element["id"] for element in elements), *(episode["id"] for episode in visible)]
+            return text, [*(element["id"] for element in elements), *covered_ids, *(episode["id"] for episode in visible)]
 
     shown = _by_section([])
     given: list[str] = []
@@ -290,10 +308,9 @@ def build_brief(
     if elements:
         extra.append(f"To save room {_SHORTENED[ESSENTIAL]}: get_world_element has them.")
     left_out: list[dict[str, Any]] = []
-    # A rule that a procedure applies yields its place to one that the agent must remember itself.
     for element, (section, line) in sorted(
         ((element, element_line(element, ESSENTIAL)) for element in elements),
-        key=lambda item: (is_applied(item[0]), _SECTIONS.index(item[1][0])),
+        key=lambda item: _SECTIONS.index(item[1][0]),
     ):
         shown[section].append(line)
         if fits(render(shown, [], extra), 1 - _OVERFLOW_SHARE):
@@ -301,9 +318,8 @@ def build_brief(
         else:
             shown[section].pop()
             left_out.append(element)
-    needed = [_overflow_line(element) for element in left_out if not is_applied(element)]
-    covered = [_overflow_line(element) for element in left_out if is_applied(element)]
-    overflow = [*([_OVERFLOW_HEADER, *needed] if needed else []), *([_APPLIED_HEADER, *covered] if covered else [])]
+    needed = [_overflow_line(element) for element in left_out]
+    overflow = [*([_OVERFLOW_HEADER, *needed] if needed else []), *listing]
     text = render(shown, overflow, extra)
     dropped = 0
     while overflow and not fits(text):
@@ -315,7 +331,8 @@ def build_brief(
             break
         notes.clear()
         text = render(shown, [], smaller)
-    return text, given
+    # The list of applied rules is cut first; a rule it no longer names has not been given.
+    return text, [*given, *(element_id for element_id in covered_ids if f"- {element_id} " in text)]
 
 
 def _overflow_line(element: Mapping[str, Any]) -> str:
@@ -351,4 +368,4 @@ def _more_corrections(count: int) -> str:
     return f"{count} more corrections wait: read consolidation_queue before you start."
 
 
-__all__ = ["append_notes", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]
+__all__ = ["append_notes", "applied_rules", "build_brief", "dated_text", "is_applied", "rank", "unlearned_corrections", "usable"]

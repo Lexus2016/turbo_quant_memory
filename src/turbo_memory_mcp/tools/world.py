@@ -43,6 +43,7 @@ from ..world.learning import (
 from ..world.lint import is_stale
 from ..world.ops import Batch
 from ..world.schema import (
+    CONFIRMED,
     CONTRADICTED,
     DEFAULT_BUDGET_TOKENS,
     DEGRADED,
@@ -64,6 +65,10 @@ _NO_SESSION = {"session": "direct", "client": None, "learning": True}
 FORMATS = ("json", "hook")
 _SIMILAR_SCORE = 0.82
 _MAX_GOAL_CHARS = 2000
+_LEFT_OUT_HINT = (
+    "The procedure ignores these confirmed rules. If its result depends on them, add them now to its code, tests and "
+    "rule_keys (save_procedure with expected_version, edits, add_tests); otherwise every later task has to check them by hand."
+)
 # People correct in passing, and an agent then agrees and forgets. This line is what turns it into evidence.
 _CORRECTION_NUDGE = (
     "If the user's message corrects or judges your work or states how this project does things, first record it: "
@@ -350,6 +355,9 @@ def update_world_model_impl(
             similar = _similar_elements(world, [item["id"] for item in batch.applied if item["op"] == "create"])
             if similar:
                 answer["similar"] = similar
+        incomplete = _procedures_without(batch)
+        if incomplete:
+            answer["procedures_without_these_rules"] = {"procedures": incomplete, "hint": _LEFT_OUT_HINT}
         if batch.drafted:
             answer["procedures_to_retest"] = [
                 {"id": element_id, "key": batch.elements[element_id]["key"]} for element_id in batch.drafted
@@ -381,6 +389,9 @@ def save_procedure_impl(
             "procedure_id": element_id, "key": entry["key"], "version": entry["version"], "state": entry["status"],
             "next": f"{cli_command()} procedure run {entry['key']} --input '<JSON>' (it tests this version first)",
         }
+        left_out = procedures.rules_left_out(batch.elements, element_id, batch.content_of(element_id))
+        if left_out:
+            answer["rules_left_out"] = {"keys": left_out, "hint": _LEFT_OUT_HINT}
         warning = _sync_with_warning(lambda: _sync_world_change(world.memory, [element_id]))
         return answer if warning is None else {**answer, "warning": warning}
 
@@ -435,6 +446,20 @@ def record_run_impl(
         return answer
 
     return _answer(action)
+
+
+def _procedures_without(batch: Batch) -> list[dict[str, Any]]:
+    """Procedures for the same tasks that do not carry out a rule this batch has just confirmed."""
+
+    changed = {item["key"] for item in batch.applied if item["status"] == CONFIRMED}
+    found = []
+    for element_id, entry in batch.elements.items():
+        if entry["kind"] != KIND_PROCEDURE or entry["status"] == RETIRED or not changed:
+            continue
+        missing = changed & set(procedures.rules_left_out(batch.elements, element_id, batch.content_of(element_id)))
+        if missing:
+            found.append({"key": entry["key"], "version": entry["version"], "rules": sorted(missing)})
+    return found
 
 
 def _similar_elements(world: WorldStore, created: Sequence[str]) -> list[dict[str, Any]]:

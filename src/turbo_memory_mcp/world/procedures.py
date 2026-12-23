@@ -16,6 +16,7 @@ from typing import Any
 from .episodes import mark_used, set_status
 from .ops import Batch, ensure_key_is_free, version_conflict
 from .schema import (
+    CONFIRMED,
     DEGRADED,
     DRAFT,
     EFFECTS_EXTERNAL,
@@ -265,6 +266,17 @@ def is_approved(element_id: str, entry: Mapping[str, Any], content: Mapping[str,
     return approval.get("hash") == approval_hash(element_id, int(entry["version"]), content)
 
 
+def rules_left_out(elements: Mapping[str, Mapping[str, Any]], element_id: str, content: Mapping[str, Any]) -> list[str]:
+    """Confirmed rules learned from the same type of tasks that the procedure does not list."""
+
+    task_types = set(elements[element_id]["task_types"])
+    return sorted(
+        entry["key"] for entry in elements.values()
+        if entry["kind"] == KIND_RULE and entry["status"] == CONFIRMED
+        and task_types & set(entry["task_types"]) and entry["key"] not in content["rule_keys"]
+    )
+
+
 def is_untested(entry: Mapping[str, Any]) -> bool:
     """A draft whose current version nobody has tried. A rule changed since then needs a new version, not a new try."""
 
@@ -367,5 +379,6 @@ __all__ = [
     "approve",
     "load",
     "record",
+    "rules_left_out",
     "save",
 ]
