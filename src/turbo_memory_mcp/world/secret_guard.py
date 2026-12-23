@@ -21,8 +21,10 @@ _MIN_FORM_CHARS = 4
 _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 # One escaped character: \uXXXX (a pair beyond the basic plane), \u{X}, \UXXXXXXXX, \xXX and %XX (several for one
 # character in UTF-8), an octal code, a numeric or named HTML reference. Any other run of backslashes is a match too.
-_ESCAPE_LAYERS = 4
-_LINE_CHARS = str.maketrans("\a\b\f\n\r\t\v", "abfnrtv")
+_ESCAPE_LAYERS = 6
+_SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
+_LINE_ESCAPE_RE = re.compile(r"\\+[nrt]")
+_STRUCTURE_RE = re.compile(r"[\[\]{},:\"]")
 _HEX = "[0-9a-fA-F]"
 _ANY_ESCAPE_RE = re.compile(
     rf"\\+u([dD][89abAB]{_HEX}{{2}})\\+u([dD][c-fC-F]{_HEX}{{2}})"
@@ -103,16 +105,19 @@ def plain_view(text: str) -> tuple[str, list[tuple[int, int]]]:
     cannot all be listed; undoing the escapes leaves one. Backslashes are left
     out: before an escape, one that belongs to the secret looks like one more
     level of nesting. For the same reason a line break becomes the letter that
-    escapes write it with.
+    escapes write it with, and a space the plus of a URL query.
     """
 
     view, spans = _undone_once(text)
-    for _ in range(_ESCAPE_LAYERS - 1):  # &amp;#39; and the like: undoing one escape can complete another
+    for _ in range(_ESCAPE_LAYERS - 1):  # %5Cu0027, &amp;#39;: undoing one escape can complete another
         if _ANY_ESCAPE_RE.search(view) is None:
             break
         view, inner = _undone_once(view)
         spans = [(spans[first][0], spans[last - 1][1]) for first, last in inner]
-    return view.translate(_LINE_CHARS), spans
+    if "\\" in view:
+        spans = [span for char, span in zip(view, spans, strict=True) if char != "\\"]
+        view = view.replace("\\", "")
+    return view.translate(_SAME_CHARS), spans
 
 
 def _undone_once(text: str) -> tuple[str, list[tuple[int, int]]]:
@@ -123,7 +128,6 @@ def _undone_once(text: str) -> tuple[str, list[tuple[int, int]]]:
         shown = _undone(match)
         if shown is None:
             continue  # only looks like an escape
-        shown = shown.replace("\\", "")
         view += [text[cursor:match.start()], shown]
         spans.extend((position, position + 1) for position in range(cursor, match.start()))
         spans.extend([match.span()] * len(shown))
@@ -165,9 +169,35 @@ def mask(text: str, secrets: Iterable[str]) -> str:
 
 
 def mask_json(value: Any, secrets: Iterable[str]) -> Any:
-    """Mask the names and texts of decoded JSON."""
+    """Mask decoded JSON: names, texts, numbers, and any part that is itself a secret stored as JSON."""
 
-    return _mask_node(value, *_wanted(secrets))
+    values = list(secrets)
+    return _mask_node(value, *_wanted(values), _parsed(values))
+
+
+def _parsed(secrets: Iterable[str]) -> list[Any]:
+    """Secrets that are JSON themselves: a number, a quoted text, a key file."""
+
+    found = []
+    for value in secrets:
+        try:
+            item = json.loads(value)
+        except (ValueError, RecursionError):
+            continue
+        if item is not None and not isinstance(item, bool):
+            found.append(item)
+    return found
+
+
+def spans_nodes(value: Any, secrets: Iterable[str]) -> bool:
+    """Whether masked JSON still shows a secret when it is written out: one that reaches over several values."""
+
+    across = [secret for secret in secrets if _STRUCTURE_RE.search(secret)]
+    if not across:
+        return False
+    wanted = _wanted(across)
+    texts = (json.dumps(value, ensure_ascii=False), json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    return any(_replace(text, *wanted) != text for text in texts)
 
 
 def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
@@ -180,24 +210,33 @@ def _replace(text: str, forms: Sequence[str], plain: Sequence[str]) -> str:
         text = text.replace(form, MASK)
     if _ANY_ESCAPE_RE.search(text) is None:
         return text
+    view, spans = plain_view(text)
     for secret in plain:
-        view, spans = plain_view(text)
-        parts, cursor, found = [], 0, view.find(secret)
+        found = view.find(secret)
+        if found < 0:
+            continue
+        parts, cursor = [], 0
         while found >= 0:
             end = found + len(secret)
             parts += [text[cursor:spans[found][0]], MASK]
             cursor, found = spans[end - 1][1], view.find(secret, end)
         text = "".join([*parts, text[cursor:]])
+        view, spans = plain_view(text)
     return text
 
 
-def _mask_node(node: Any, forms: Sequence[str], plain: Sequence[str]) -> Any:
+def _mask_node(node: Any, forms: Sequence[str], plain: Sequence[str], parsed: Sequence[Any]) -> Any:
+    if any(type(node) is type(item) and node == item for item in parsed):
+        return MASK
     if isinstance(node, str):
         return _replace(node, forms, plain)
     if isinstance(node, Mapping):
-        return {_replace(str(name), forms, plain): _mask_node(item, forms, plain) for name, item in node.items()}
+        return {_replace(str(name), forms, plain): _mask_node(item, forms, plain, parsed) for name, item in node.items()}
     if isinstance(node, list):
-        return [_mask_node(item, forms, plain) for item in node]
+        return [_mask_node(item, forms, plain, parsed) for item in node]
+    if isinstance(node, (int, float)) and not isinstance(node, bool):
+        text = json.dumps(node)
+        return node if _replace(text, forms, plain) == text else MASK
     return node
 
 
@@ -225,7 +264,7 @@ def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
     # Line breaks become spaces before a text is stored, which can put a broken secret together again.
     whole = "\0".join([*texts, *(one_line(text) for text in texts)])
     view = plain_view(whole)[0]
-    if _CREDENTIAL_RE.search(whole) or _CREDENTIAL_RE.search(view):
+    if any(_CREDENTIAL_RE.search(text) for text in (whole, view, _LINE_ESCAPE_RE.sub(" ", whole))):
         raise _refusal("a credential")
     for name, value in vault_values(world).items():
         if any(form in whole for form in secret_forms(value)) or any(form in view for form in plain_secrets([value])):
@@ -265,4 +304,4 @@ def _least_length(value: str) -> int:
     return _MIN_VAULT_CHARS
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "plain_secrets", "plain_view", "secret_forms", "vault_values"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "plain_secrets", "plain_view", "secret_forms", "spans_nodes", "vault_values"]

@@ -509,11 +509,16 @@ def test_a_merge_accepts_what_is_known_about_older_times(world: World) -> None:
 
     create("a", effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "since": "2020-01-01", "then": "A"}])
     create("b", effective_from="2018-01-01", earlier=[{"until": "2018-01-01", "since": "2015-01-01", "then": "B"}])
-    earlier = [{"until": "2026-10-01", "then": "A and B2"}, {"until": "2018-01-01", "since": "2015-01-01", "then": "B"}]
-    content = {**RULE, "effective_from": "2026-10-01", "earlier": earlier}
-    answer = world("update_world_model", episode_ids=[world.reviewed("one")],
-                   ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
-    assert answer["status"] == "ok"
+    oldest = {"until": "2018-01-01", "since": "2015-01-01", "then": "B"}
+
+    def merge(*periods: dict[str, str]) -> dict[str, Any]:
+        content = {**RULE, "effective_from": "2026-10-01", "earlier": [*periods, oldest]}
+        return world("update_world_model", episode_ids=[world.reviewed("one")],
+                     ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
+
+    refused = merge({"until": "2026-10-01", "then": "A and B2"})  # would claim to know A between 2018 and 2020
+    assert refused["code"] == "invalid_schema" and "until='2020-01-01'" in refused["conflicts"][0]["hint"]
+    assert merge({"until": "2026-10-01", "then": "A and B2"}, {"until": "2020-01-01", "then": "B2"})["status"] == "ok"
 
     create("c", effective_from="2026-11-01")
     answer = world("update_world_model", episode_ids=[world.reviewed("two")],
@@ -552,7 +557,8 @@ def test_a_batch_of_changes_to_a_seen_rule_does_not_repeat_it(world: World) -> N
 
 
 def test_credentials_are_recognized_behind_escapes(world: World) -> None:
-    assert world("start_task", goal="use ghp\\u005f" + "a1B2" * 10)["code"] == "secret_in_payload"
+    for goal in ("use ghp\\u005f", "use\\nghp_", "use\\\\tghp_"):
+        assert world("start_task", goal=goal + "a1B2" * 10)["code"] == "secret_in_payload"
 
 
 def test_a_vault_value_is_refused_as_a_task_type(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

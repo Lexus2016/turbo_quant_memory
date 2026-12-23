@@ -1417,6 +1417,9 @@ MIXED_FORMS = [
     ("pä'sw0rd!1x", "p%C3%A4'sw0rd!1x"), ("pä'sw0rd!1x", r"p\xc3\xa4\x27sw0rd!1x"), (ODD_SECRET, r"Zq7\u{27}k+R=w9&Lm2/xP"),
     (ODD_SECRET, r"Zq7\047k\053R=w9&Lm2/xP"), (ODD_SECRET, r"Zq7\U00000027k+R=w9&Lm2/xP"),
     ("a🎬b'cdef12", r"a\ud83c\udfacb\u0027cdef12"), ("a🎬b'cdef12", "a%F0%9F%8E%ACb'cdef12"),
+    (ODD_SECRET, "Zq7%5Cu0027k%5Cu002BR%3Dw9%5Cu0026Lm2%2FxP"), ("pä'sw0rd!1x", "p%255Cu00e4&#92;u0027sw0rd!1x"),
+    (ODD_SECRET, r"Zq7\u0027k+R=w9&Lm2/x\u0050"), (ODD_SECRET, "Zq7%5Cu0027k+R=w9&Lm2/x%5Cu0050"),
+    ("my pass~w*rd 7", "my+pass%7Ew*rd+7"), ("a🎬b'cdef12", r"a\U0001F3ACb\u0027cdef12"),
     ("first\nsec'ond", r"first\\nsec\\u0027ond"), ("x>>>?secret-value~~", r"eD4\u002BPj9zZWNyZXQtdmFsdWV\u002Bfg=="),
 ]
 
@@ -1456,6 +1459,58 @@ def test_masking_cannot_make_a_good_answer_invalid(shell: Shell, secret: str, an
     code, report = shell("run", "double", "--input", '{"n": 1}')
     assert code == 0 and report["output"]["result"] == shown
     assert shell.status() == "verified"
+
+
+KEY_FILE = json.dumps({"type": "account", "private_key": "MIIEvQ-made-up-0123456789", "port": 8443})
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize(("secret", "code", "shown"), [
+    ("-1009876543210", "print(json.dumps({'chat': {'id': int(secret)}, 'ok': True}))", {"chat": {"id": "***"}, "ok": True}),
+    ("4829130577", "print(json.dumps([int(secret), 5, 1.5]))", ["***", 5, 1.5]),
+    ("4829130577", "print(json.dumps([-int(secret), float(secret)]))", ["***", "***"]),
+    ("48291305.77", "print(json.dumps({'n': float(secret)}))", {"n": "***"}),
+    (KEY_FILE, "print(secret)", "***"),
+    (KEY_FILE, "print(json.dumps({'key': json.loads(secret), 'text': secret}))", {"key": "***", "text": "***"}),
+    ('"quoted-secret-1"', "print(json.dumps({'a': json.loads(secret)}))", {"a": "***"}),
+    ('"user-1", "pass-2"', "print('[' + secret + ']')", None),
+    ('"user-1","pass-2"', "print(json.dumps({'k': json.loads('[' + secret + ']')}))", None),
+])
+def test_a_secret_that_is_not_a_plain_text_is_masked_too(
+    shell: Shell, capsys: pytest.CaptureFixture[str], declared: bool, secret: str, code: str, shown: Any
+) -> None:
+    shell.world("set_secret", name="ODD", value=secret)
+    Path("odd.txt").write_text(secret, encoding="utf-8")
+    source = "os.environ['ODD']" if declared else "open('odd.txt').read()"
+    shell.save(code=f"import json, os\nsecret = {source}\n{code}\n", output_schema={}, secrets=["ODD"] if declared else [],
+               tests=[{"input": {"n": 1}, "expected_output": "something else"}])
+    capsys.readouterr()
+    assert main(["procedure", "test", "double"]) == 1
+    printed = capsys.readouterr().out
+    if shown is not None:
+        assert json.dumps(shown) in json.loads(printed)["tests"][0]["detail"]
+    parts = [secret, "MIIEvQ", "user-1", "pass-2", "quoted-secret", "9876543210", "4829130577", "48291305.77"]
+    for text in (printed, *(path.read_text(encoding="utf-8") for path in shell.world.store.root.rglob("*") if path.is_file())):
+        assert not any(part in text for part in parts), text[:600]
+
+
+def test_many_secrets_do_not_slow_down_masking() -> None:
+    secrets = [f"p{number}'ss+w0rd&{number * 7919}" for number in range(60)]
+    capture = type("Capture", (), {"truncated": True, "kept": (r"line \u0041 &amp; %20 text " * 2500).encode()})()
+    began = time.monotonic()
+    runner._stream_text(capture, secrets, killed=False)
+    assert time.monotonic() - began < 4
+
+
+def test_what_only_looks_like_an_escape_stays() -> None:
+    for text in ("&#9999999; x", "&#x110000;", "&nosuchname;", r"\U00110000 y", "100% sure %zz", "a &amp; b"):
+        assert runner.mask(text, [ODD_SECRET]) == text
+        assert runner.mask(text + ODD_FORMS[0], [ODD_SECRET]) == text + runner.MASK
+
+
+def test_the_unmasked_output_is_not_part_of_a_printed_outcome() -> None:
+    outcome = _execute("import os\nprint(os.environ['T'])\n", secrets={"T": ODD_SECRET})
+    assert ODD_SECRET in outcome.raw_stdout and ODD_SECRET not in repr(outcome) + outcome.stdout
 
 
 def test_a_private_output_file_is_never_readable_by_others(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:

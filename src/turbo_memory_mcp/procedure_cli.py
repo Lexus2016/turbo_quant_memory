@@ -224,7 +224,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
 
     from .world import runner
-    from .world.secret_guard import mask_json, vault_values
+    from .world.secret_guard import MASK, mask_json, spans_nodes, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -246,7 +246,10 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
         return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
     try:
         decoded = json.loads(outcome.raw_stdout)  # masking first could break the JSON
-        output = mask_json(decoded, [*secrets.values(), *known])
+        values = [*secrets.values(), *known]
+        output = mask_json(decoded, values)
+        if spans_nodes(output, values):
+            return RUN_FAILED, "the output holds a secret in a form that cannot be masked", None, replace(outcome, stdout=MASK)
         if output != decoded:
             outcome = replace(outcome, stdout=json.dumps(output, ensure_ascii=False))
     except (ValueError, RecursionError):

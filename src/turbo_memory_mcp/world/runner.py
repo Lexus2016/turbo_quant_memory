@@ -43,7 +43,7 @@ class Outcome:
 
     exit_code: int | None
     stdout: str
-    raw_stdout: str = field(repr=False)  # unmasked, for decoding only: it must never be stored or shown
+    raw_stdout: str = field(repr=False)  # unmasked: only for mask_json, never to be stored or shown
     stderr: str
     stdout_truncated: bool
     failure: str | None
