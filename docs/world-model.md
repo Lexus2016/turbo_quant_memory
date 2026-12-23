@@ -20,7 +20,7 @@ An episode without calls for 30 minutes is closed as `unknown`. Unfinished learn
 
 An existing base helps from the first task after the upgrade. `start_task` adds up to five earlier notes about the task to the brief, from the project and from global memory, marked as unverified. This reads only the search index: 45-70 ms on a project with ten thousand notes.
 
-The notes then become rules little by little. After a finished task, at most once per five tasks, the agent gets a few notes about that work and turns what still holds into rules with `evidence: note:<id>`. Such a rule is a `hypothesis` until a person or a check confirms it. A note is offered twice at most. Nothing is converted in bulk and nothing runs in the background: that would need a language model and would spend your tokens without asking.
+The notes then become rules little by little. After a finished task, at most once per five tasks of a session, the agent gets a few notes about that work and turns what still holds into rules with `evidence: note:<id>`. Such a rule is a `hypothesis` until a person or a check confirms it. A note is offered twice at most. Nothing is converted in bulk and nothing runs in the background: that would need a language model and would spend your tokens without asking.
 
 ## Elements and trust
 
@@ -41,7 +41,7 @@ The notes then become rules little by little. After a finished task, at most onc
 A procedure is a Python program (standard library only) that reads one JSON value from stdin and prints one JSON value to stdout. The agent stores it with `save_procedure`; it is run by a separate command, never inside the MCP server, so a slow or broken script does not block memory.
 
 ```bash
-turbo-memory-mcp procedure test <key>                      # passing its tests makes it verified
+turbo-memory-mcp procedure test <key>                      # passing its tests makes it verified; `run` does this itself for a new version
 turbo-memory-mcp procedure run <key> --input input.json    # or inline JSON, or - for stdin; --output FILE saves the result
 turbo-memory-mcp procedure approve <key>                   # external effects: the owner, in a terminal
 turbo-memory-mcp procedure list
@@ -51,7 +51,7 @@ turbo-memory-mcp procedure list
 | :--- | :--- |
 | 0 | done |
 | 1 | the procedure failed; two failures in a row, or one failed `procedure test`, make it `degraded` |
-| 2 | not run: wrong input, a missing precondition, no approval, changed code |
+| 2 | not run: failed tests of a new version, wrong input, a missing precondition, no approval, changed code |
 | 75 | an outside service is unavailable; recorded, not counted as a failure. The program reports this by exiting with 75 itself |
 
 - **Changed code does not run.** The hash is checked before every run. After an edit on disk, `procedure test` registers the new version and tests it.

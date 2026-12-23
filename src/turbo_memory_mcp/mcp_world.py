@@ -166,6 +166,7 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
         - revise: key + expected_version + only the changed content fields (or restore_version)
           Write only what holds now; the server keeps the history. Use effective_from only when the reviewer or
           the source names the date of a change: the old text then stays in force for work dated before it.
+          Merging dated rules: give effective_from and earlier: [{until, then}] in content.
         - merge: target key + content + sources[] (+ expected_version if the target exists)
         - confirm | contradict | retire: key (+ reason)
         evidence defaults to episode_ids; else ["episode:<id>", "note:<id>", "file:<path>"].
@@ -178,7 +179,7 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
         manifest: dict[str, Any], code: str | None = None, tests: list[dict[str, Any]] | None = None,
         edits: list[dict[str, str]] | None = None, add_tests: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Store repeatable work as a program; it stays a draft until `turbo-memory-mcp procedure test <key>` passes.
+        """Store repeatable work as a program. It stays a draft until its tests pass; the first `procedure run` runs them.
 
         manifest: {key, goal, input_schema, output_schema, effects: none|local|external, evidence: ["episode:<id>"],
         rule_keys?: [rules it carries out], preconditions?: [{"program": "ffmpeg"} | {"file": path} | {"input_file": field}],

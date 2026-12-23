@@ -10,7 +10,6 @@ from typing import Any
 from .schema import (
     CONFIRMED,
     CONTRADICTED,
-    DEGRADED,
     DRAFT,
     EPISODE_IDLE_SECONDS,
     ERR_EPISODE_CLOSED,
@@ -28,7 +27,6 @@ from .schema import (
     OUTCOMES,
     RETIRED,
     TRUSTED_SOURCES,
-    VERIFIED,
     WorldError,
     check_transition,
     invalid,
@@ -302,10 +300,11 @@ def draft_dependents(
 
     drafted = []
     for element_id, entry in elements.items():
-        if entry["kind"] == KIND_PROCEDURE and entry["status"] in {VERIFIED, DEGRADED} and (
+        if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED and not entry.get("outdated_by") and (
             rule_key in content_of(element_id)["rule_keys"]
         ):
             set_status(entry, DRAFT, reason=f"rule {rule_key} changed")
+            entry["outdated_by"] = rule_key
             drafted.append(element_id)
     return drafted
 

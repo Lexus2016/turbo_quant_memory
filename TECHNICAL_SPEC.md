@@ -182,6 +182,7 @@ The canonical store is JSON under `<storage_root>/projects/<project_id>/world/`;
 | `elements/<id>/v<N>.json` | content of one version, never edited in place |
 | `code/<id>/v<N>.py`, `v<N>.tests.json` | code and tests of a procedure version |
 | `episodes/<id>.json` | one task: goal, used elements, observations, outcome, `outcome_source`, feedback, usage. Evidence, not knowledge; kept 90 days, longer while cited |
+| `note_offers.json` | how often each earlier note was offered for distillation |
 | `runs/<id>.json` | masked output of the latest run of a procedure |
 | `sessions/<id>.json`, `queue.json` | pacing of reminders; the list of open and unprocessed episodes. Derived from the episodes |
 

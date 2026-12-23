@@ -167,6 +167,55 @@ def test_a_dated_change_keeps_the_old_text_for_earlier_work(world: World) -> Non
     assert revise(4, earlier=[{"until": "2026-08-01"}])["code"] == "invalid_schema"
 
 
+def _dated(world: World) -> Any:
+    """A rule that said A, then B from September, then C from October; returns a function that revises it."""
+    world.rule("tax", then="A")
+    version = [0]
+
+    def revise(**content: Any) -> dict[str, Any]:
+        version[0] += 1
+        answer = world("update_world_model", episode_ids=[world.reviewed("notice")],
+                       ops=[{"op": "revise", "key": "tax", "expected_version": version[0], "content": content}])
+        assert answer["status"] == "ok", answer
+        content_now = world("get_world_element", id="tax")["element"]["content"]
+        return {"from": content_now["effective_from"], "then": content_now["then"],
+                "earlier": [(item["until"], item["then"]) for item in content_now["earlier"]]}
+
+    revise(then="B", effective_from="2026-09-01")
+    revise(then="C", effective_from="2026-10-01")
+    return revise
+
+
+@pytest.mark.parametrize(("date", "earlier"), [
+    ("2026-11-01", [("2026-11-01", "B"), ("2026-09-01", "A")]),
+    ("2026-09-15", [("2026-09-15", "B"), ("2026-09-01", "A")]),
+    ("2026-08-01", [("2026-08-01", "A")]),
+    ("", []),
+])
+def test_correcting_a_date_leaves_no_gap_and_no_overlap(world: World, date: str, earlier: list[tuple[str, str]]) -> None:
+    after = _dated(world)(effective_from=date)
+    assert after == {"from": date, "then": "C", "earlier": earlier}
+
+
+def test_a_dated_change_of_any_part_keeps_the_old_part(world: World) -> None:
+    revise = _dated(world)
+    after = revise(exceptions=["small invoices"], effective_from="2026-11-01")
+    assert after["then"] == "C" and after["earlier"][0] == ("2026-11-01", "C (without exceptions)")
+    after = revise(exceptions=[], acceptance="looks right", effective_from="2026-12-01")
+    assert after["earlier"][0] == ("2026-12-01", "C (except small invoices) (check: the slot is 18:00)")
+    assert revise(earlier=[{"until": "2026-12-01", "then": "D"}])["earlier"] == [("2026-12-01", "D")]
+
+
+def test_a_merge_does_not_drop_dates_in_silence(world: World) -> None:
+    _dated(world)
+    world.rule("other")
+    op = {"op": "merge", "kind": "rule", "key": "all", "sources": ["tax", "other"], "content": RULE}
+    episode = world.reviewed("one table")
+    assert world("update_world_model", ops=[op], episode_ids=[episode])["code"] == "invalid_schema"
+    content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "B"}]}
+    assert world("update_world_model", ops=[{**op, "content": content}], episode_ids=[episode])["status"] == "ok"
+
+
 def test_revise_needs_the_expected_version(world: World) -> None:
     world.rule()
     op = {"op": "revise", "key": "slot", "content": {"then": "x"}}

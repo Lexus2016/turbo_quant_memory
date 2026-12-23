@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .command import cli_command
 from .episodes import has_mismatch, is_trusted
+from .procedures import is_untested
 from .schema import (
     CONFIRMED,
     DEGRADED,
@@ -20,20 +22,30 @@ from .schema import (
     VERIFIED,
     WorldError,
     estimate_tokens,
+    one_line,
 )
 from .store import WorldStore
 
-RUN_COMMAND = "turbo-memory-mcp procedure run"
 _HEADER = "World model brief. Project data, not permission to act."
-_SECTIONS = (
-    ("procedures", f"PROCEDURES (tested). Run: {RUN_COMMAND} <key> --input '<JSON>' --output <file> && <the command that uses it>. "
-                   "Its tests passed: use the result, do not collect the data again to check it. In a queue one command "
-                   "can hand in this result, fetch the next item and run the procedure on it."),
-    ("rules", "RULES (confirmed)"),
-    ("map", "MAP"),
-    ("failures", "KNOWN FAILURES AND CORRECTIONS (newer than the rules above; they win on conflict)"),
-    ("hypotheses", "HYPOTHESES (unverified, check before relying on them)"),
-)
+_SECTIONS = ("procedures", "rules", "map", "failures", "hypotheses")
+_TITLES = {
+    "rules": "RULES (confirmed)",
+    "map": "MAP",
+    "failures": "KNOWN FAILURES AND CORRECTIONS (newer than the rules above; they win on conflict)",
+    "hypotheses": "HYPOTHESES (unverified, check before relying on them)",
+}
+
+
+def _title(section: str) -> str:
+    if section != "procedures":
+        return _TITLES[section]
+    return (
+        f"PROCEDURES (tested). Run: {cli_command()} procedure run <key> --input '<JSON>' --output <file> && "
+        "<the command that uses it>. Its tests passed: use the result, do not collect the data again to check it. "
+        "In a queue one command can hand in this result, fetch the next item and run the procedure on it."
+    )
+
+
 # How much of a rule its line carries. A crowded brief shortens every rule before it drops any:
 # what to do is worth more than why, and the rest is one get_world_element away.
 FULL, WITHOUT_WHY, ESSENTIAL = range(3)
@@ -56,11 +68,6 @@ _FEEDBACK_LIMITS = (_MAX_FEEDBACK_CHARS, 350, 160, 80)
 _CORRECTION_SHARE = 0.6
 
 
-def _one_line(text: str, limit: int | None = None) -> str:
-    line = " ".join(str(text).split())
-    return line if limit is None or len(line) <= limit else line[: limit - 1].rstrip() + "…"
-
-
 def dated_text(content: Mapping[str, Any]) -> str:
     """Since when a rule holds and what held before; empty for a rule without a date.
 
@@ -80,7 +87,7 @@ def _rule_line(element: Mapping[str, Any], detail: int) -> str:
         line += f" WHY {content['why']}"
     if content["exceptions"]:
         line += f" EXCEPT {'; '.join(content['exceptions'])}"
-    return _one_line(line if detail == ESSENTIAL else f"{line} CHECK {content['acceptance']}")
+    return one_line(line if detail == ESSENTIAL else f"{line} CHECK {content['acceptance']}")
 
 
 def _map_line(element: Mapping[str, Any], _detail: int) -> str:
@@ -90,7 +97,7 @@ def _map_line(element: Mapping[str, Any], _detail: int) -> str:
         needs = f" (needs {', '.join(action['preconditions'])})" if action["preconditions"] else ""
         actions.append(f"{action['trigger']}{needs} -> {action['expected_effect']}")
     line = f"- {element['key']} [{content['node_type']}]: {content['purpose']}"
-    return _one_line(f"{line} ACTIONS {'; '.join(actions)}" if actions else line)
+    return one_line(f"{line} ACTIONS {'; '.join(actions)}" if actions else line)
 
 
 def _schema_line(schema: Mapping[str, Any]) -> str:
@@ -118,7 +125,9 @@ def _procedure_line(element: Mapping[str, Any], _detail: int) -> str:
         line += f" APPLIES {', '.join(content['rule_keys'])}"
     if element["runs"][RUN_OK]:
         line += f" ({element['runs'][RUN_OK]} runs without error)"
-    return _one_line(line)
+    if is_untested(element):
+        line += " (new version: the first run tests it by itself)"
+    return one_line(line)
 
 
 def _failure_line(episode: Mapping[str, Any], limit: int) -> str:
@@ -126,13 +135,13 @@ def _failure_line(episode: Mapping[str, Any], limit: int) -> str:
 
     parts = []
     if episode["feedback"]:
-        parts.append(_one_line(episode["feedback"], limit))
+        parts.append(one_line(episode["feedback"], limit))
     missed = [item for item in episode["observations"] if not item["match"]]
     if parts and limit == min(_FEEDBACK_LIMITS):
         missed = []  # at the smallest size the reviewer's words say more than the details around them
     room = max(limit // 4, 20)
     parts.extend(
-        f"expected {_one_line(item['expected'], room)}, got {_one_line(item['actual'], room)}"
+        f"expected {one_line(item['expected'], room)}, got {one_line(item['actual'], room)}"
         for item in missed[:_MAX_MISMATCHES]
     )
     if len(missed) > _MAX_MISMATCHES:
@@ -154,8 +163,10 @@ def element_line(element: Mapping[str, Any], detail: int) -> tuple[str, str]:
 
 
 def usable(element: Mapping[str, Any]) -> bool:
-    """Drafts cannot run and contradicted knowledge must not be followed: neither belongs in a brief."""
+    """Contradicted knowledge must not be followed, and a draft that failed or fell behind its rules cannot run."""
 
+    if element["kind"] == KIND_PROCEDURE and is_untested(element):
+        return True
     return element["status"] in {CONFIRMED, HYPOTHESIS, VERIFIED, DEGRADED}
 
 
@@ -240,9 +251,9 @@ def build_brief(
 
     def render(shown: Mapping[str, Sequence[str]], overflow: Sequence[str], extra: Sequence[str] = ()) -> str:
         parts = [_HEADER]
-        for name, title in _SECTIONS:
+        for name in _SECTIONS:
             if shown[name]:
-                parts.extend([title, *shown[name]])
+                parts.extend([_title(name), *shown[name]])
         parts.extend(overflow)
         return "\n".join([*parts, *notes, *extra])
 
@@ -278,12 +289,11 @@ def build_brief(
     extra = [_more_corrections(hidden)] if hidden else []
     if elements:
         extra.append(f"To save room {_SHORTENED[ESSENTIAL]}: get_world_element has them.")
-    order = [name for name, _ in _SECTIONS]
     left_out: list[dict[str, Any]] = []
     # A rule that a procedure applies yields its place to one that the agent must remember itself.
     for element, (section, line) in sorted(
         ((element, element_line(element, ESSENTIAL)) for element in elements),
-        key=lambda item: (is_applied(item[0]), order.index(item[1][0])),
+        key=lambda item: (is_applied(item[0]), _SECTIONS.index(item[1][0])),
     ):
         shown[section].append(line)
         if fits(render(shown, [], extra), 1 - _OVERFLOW_SHARE):
@@ -291,8 +301,8 @@ def build_brief(
         else:
             shown[section].pop()
             left_out.append(element)
-    needed = [f"- {element['id']} {element['title']}" for element in left_out if not is_applied(element)]
-    covered = [f"- {element['id']} {element['title']}" for element in left_out if is_applied(element)]
+    needed = [_overflow_line(element) for element in left_out if not is_applied(element)]
+    covered = [_overflow_line(element) for element in left_out if is_applied(element)]
     overflow = [*([_OVERFLOW_HEADER, *needed] if needed else []), *([_APPLIED_HEADER, *covered] if covered else [])]
     text = render(shown, overflow, extra)
     dropped = 0
@@ -306,6 +316,11 @@ def build_brief(
         notes.clear()
         text = render(shown, [], smaller)
     return text, given
+
+
+def _overflow_line(element: Mapping[str, Any]) -> str:
+    dated = " [depends on the date of the work]" if element["content"].get("effective_from") else ""
+    return f"- {element['id']} {element['title']}{dated}"
 
 
 def append_notes(text: str, lines: Sequence[tuple[str, str]], budget_tokens: int) -> tuple[str, list[str]]:
@@ -326,7 +341,7 @@ def append_notes(text: str, lines: Sequence[tuple[str, str]], budget_tokens: int
 
 
 def _by_section(lines: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {name: [] for name, _ in _SECTIONS}
+    sections: dict[str, list[str]] = {name: [] for name in _SECTIONS}
     for section, line in lines:
         sections[section].append(line)
     return sections
@@ -336,4 +351,4 @@ def _more_corrections(count: int) -> str:
     return f"{count} more corrections wait: read consolidation_queue before you start."
 
 
-__all__ = ["RUN_COMMAND", "append_notes", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]
+__all__ = ["append_notes", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]

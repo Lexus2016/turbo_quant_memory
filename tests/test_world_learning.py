@@ -521,6 +521,30 @@ def test_a_correction_postpones_the_request_until_the_work_settles(world: World)
     assert asked == [7]
 
 
+def test_accepted_tasks_count_whatever_steps_they_report(world: World) -> None:
+    for name in ("alpha", "beta", "gamma"):
+        world("start_task", goal=name, task_type="export")
+        world("finish_task", outcome="success", outcome_source="human", feedback="ok", steps=[f"python export.py {name}.mp4"])
+    assert "accepted" in world("start_task", goal="delta", task_type="export")["do_first"]
+
+
+def test_the_request_does_not_claim_a_verdict_nobody_gave(world: World) -> None:
+    for number in range(3):
+        world("start_task", goal=f"t{number}", task_type="export")
+        world("finish_task", outcome="success", outcome_source="agent", steps=["export"])
+    request = world("start_task", goal="next", task_type="export")["do_first"]
+    assert "went the same way" in request and "by hand and accepted" not in request
+
+
+def test_a_late_rejection_restarts_the_count(world: World) -> None:
+    late = world.session("slow")("start_task", goal="slow", task_type="export")["episode_id"]
+    for number in range(3):
+        world("start_task", goal=f"t{number}", task_type="export")
+        world("finish_task", outcome="success", outcome_source="human", feedback="ok")
+    world.session("slow")("finish_task", episode_id=late, outcome="failure", outcome_source="human", feedback="all wrong")
+    assert "do_first" not in world("start_task", goal="next", task_type="export")
+
+
 def test_work_only_the_agent_judged_asks_for_no_procedure(world: World) -> None:
     for number in range(5):
         assert "do_first" not in world("start_task", goal=f"note {number}", task_type="notes")

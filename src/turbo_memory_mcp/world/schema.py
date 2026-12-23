@@ -202,6 +202,11 @@ def normalize_kind(value: Any) -> str:
     return kind
 
 
+def check_unicode(text: str, field: str) -> None:
+    if any("\ud800" <= char <= "\udfff" for char in text):
+        raise invalid(f"{field} holds half of a character pair", "Send valid Unicode text.")
+
+
 def text_field(value: Any, field: str, *, required: bool = True) -> str:
     if value is None:
         value = ""
@@ -210,8 +215,7 @@ def text_field(value: Any, field: str, *, required: bool = True) -> str:
     text = value.strip()
     if required and not text:
         raise invalid(f"{field} must not be empty")
-    if any("\ud800" <= char <= "\udfff" for char in text):
-        raise invalid(f"{field} holds half of a character pair", "Send valid Unicode text.")
+    check_unicode(text, field)
     if len(text) > MAX_TEXT_CHARS:
         raise invalid(f"{field} is longer than {MAX_TEXT_CHARS} characters", "Keep one fact per element; shorten it.")
     return text
@@ -247,9 +251,12 @@ def _json_schema(value: Any, field: str) -> dict[str, Any]:
 
     try:
         Draft202012Validator.check_schema(schema)
+        remote = any(not str(target).startswith("#") for target in _references(schema))
     except SchemaError as exc:
         raise invalid(f"{field} is not a valid JSON Schema: {exc.message}") from None
-    if any(not str(target).startswith("#") for target in _references(schema)):
+    except RecursionError:
+        raise invalid(f"{field} is nested too deeply") from None
+    if remote:
         raise invalid(f"{field} may only use local '#...' references", "Inline the referenced schema.")
     return schema
 
@@ -404,6 +411,13 @@ def title_of(kind: str, key: str, content: Mapping[str, Any]) -> str:
     summary = {KIND_RULE: "then", KIND_MAP_NODE: "purpose", KIND_PROCEDURE: "goal"}[kind]
     text = " ".join(str(content.get(summary, "")).split())
     return f"{key}: {text[:80].rstrip()}…" if len(text) > 80 else f"{key}: {text}"
+
+
+def one_line(text: Any, limit: int | None = None) -> str:
+    """Text without line breaks, cut to ``limit`` characters: stored text must not add lines to a brief."""
+
+    line = " ".join(str(text).split())
+    return line if limit is None or len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
 def estimate_tokens(text: str) -> int:

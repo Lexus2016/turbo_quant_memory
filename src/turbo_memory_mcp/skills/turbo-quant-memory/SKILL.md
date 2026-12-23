@@ -171,7 +171,7 @@ Applies when the tools `start_task` and `update_world_model` are present. The pr
 **Procedures**
 
 - Asked for in `do_first` of a `start_task` answer, or obvious after repeating the same mechanical steps? `save_procedure(manifest, code, tests)`: standard-library Python, one JSON value in, one out, tests from cases that were really accepted, `rule_keys` of the rules it carries out.
-- Then `turbo-memory-mcp procedure test <key>`; after it passes, `turbo-memory-mcp procedure run <key> --input <file|JSON|-> [--output <file>]`, chained with `&&` to the command that uses the result. Exit code 2 means it did not run and says why; 75 means an outside service is down.
+- Then `turbo-memory-mcp procedure run <key> --input <file|JSON|-> [--output <file>]`, chained with `&&` to the command that uses the result. The first run of a new version tests it by itself; `procedure test <key>` does only that. Use the exact command that the brief shows. Exit code 2 means it did not run and says why; 75 means an outside service is down.
 - Declare `effects: external` for anything that sends, publishes, deletes or pays. Only the owner can approve such a version, in their own terminal with `turbo-memory-mcp procedure approve <key>`: ask them, never try it yourself.
 
 UK: Модель діє, коли є інструменти `start_task` та `update_world_model`. Починайте задачу з `start_task`, оцінку людини чи перевірки передавайте дослівно через `finish_task`, після виправлення одразу надсилайте один пакет `update_world_model` і не просіть на це дозволу. Власник переглядає та скасовує вивчене командами `turbo-memory-mcp world list | show | rollback | retire`.

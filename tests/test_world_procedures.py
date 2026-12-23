@@ -64,10 +64,7 @@ def shell_fixture(world: World, capsys: pytest.CaptureFixture[str], monkeypatch:
 
 def test_a_procedure_is_a_draft_until_its_tests_pass_then_runs(shell: Shell) -> None:
     saved = shell.save()
-    assert (saved["state"], saved["version"], saved["next"]) == ("draft", 1, "turbo-memory-mcp procedure test double")
-    code, refused = shell("run", "double", "--input", '{"n": 5}')
-    assert code == 2 and "draft" in refused["message"]
-
+    assert (saved["state"], saved["version"]) == ("draft", 1) and "procedure run double" in saved["next"]
     code, tested = shell("test", "double")
     assert (code, tested["status"], tested["procedure_status"]) == (0, "ok", "verified")
     code, ran = shell("run", "double", "--input", '{"n": 5}')
@@ -507,11 +504,12 @@ def test_results_go_through_the_daemon_when_one_runs(shell: Shell, monkeypatch: 
 
 def test_the_list_and_the_brief_show_what_can_run(shell: Shell) -> None:
     shell.save()
-    assert "double" not in shell.world.session("s2")("start_task", goal="double a number")["brief"]
+    assert "the first run tests it by itself" in shell.world.session("s2")("start_task", goal="double a number")["brief"]
     shell("test", "double")
+    shell("run", "double", "--input", '{"n": 1}')
     brief = shell.world.session("s3")("start_task", goal="double a number")["brief"]
-    assert "PROCEDURES (tested). Run: turbo-memory-mcp procedure run" in brief
-    assert "- double: double a number IN {n:integer} OUT {result:integer}" in brief
+    assert "PROCEDURES (tested). Run: " in brief and "by itself" not in brief
+    assert "- double: double a number IN {n:integer} OUT {result:integer} (2 runs without error)" in brief
     listed = shell("list")[1]["procedures"]
     assert [(row["key"], row["status"]) for row in listed] == [("double", "verified")]
 
@@ -866,3 +864,147 @@ def test_a_crowded_brief_puts_rules_that_a_procedure_applies_last(shell: Shell) 
     assert "ask the editor by hand" in brief
     assert "NOT SHOWN, the procedures above apply them" in brief and f"APPLIES {', '.join(keys)}" in brief
     assert estimate_tokens(brief) <= 500
+
+
+def test_the_first_run_of_a_new_version_tests_it(shell: Shell) -> None:
+    shell.save(tests=[{"input": {"n": 2}, "expected_output": {"result": 5}}])
+    code, answer = shell("run", "double", "--input", '{"n": 1}')
+    assert code == 2 and "did not pass" in answer["message"] and shell.status() == "draft"
+    code, answer = shell("run", "double", "--input", '{"n": 1}')  # it failed once; trying again proves nothing
+    assert code == 2 and "Correct it" in answer["message"]
+    assert "double" not in shell.world.session("s2")("start_task", goal="double a number")["brief"]
+
+    shell.save(expected_version=1)
+    code, answer = shell("run", "double", "--input", '{"n": 4}')
+    assert code == 0 and answer["output"] == {"result": 8} and shell.status() == "verified"
+
+
+def test_a_changed_rule_needs_a_new_version_not_a_new_try(shell: Shell) -> None:
+    world = shell.world
+    world.rule()
+    shell.save(rule_keys=["slot"])
+    world("update_world_model", episode_ids=[world.reviewed("moved")],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 2  # written for the old rule, although never tried
+    world("save_procedure", manifest={"key": "double", "expected_version": 1, "evidence": [f"episode:{world.reviewed('z')}"]},
+          edits=[{"old": "* 2", "new": "* 2 * 1"}])
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 0
+
+
+@pytest.mark.parametrize(("output", "value"), [('{"result": "\\\\ud83d"}', "\ud83d"), ('{"result": "ok"}', "ok")])
+def test_a_finished_result_reaches_the_file_whatever_it_holds(shell: Shell, output: str, value: str) -> None:
+    shell.save(code=f"print('{output}')\n", output_schema={}, tests=[{"input": {"n": 1}, "expected_output": {"result": "ok"}}]
+               if "ok" in output else [{"input": {"n": 1}, "expected_output": {"result": "x"}}])
+    if "ok" not in output:
+        monkey = shell.world.store
+        with monkey.lock():  # a test cannot hold such a character, so the version is marked as tested by hand
+            elements = monkey.read_index()
+            next(iter(elements.values()))["status"] = "verified"
+            monkey.commit_index(elements)
+    Path("out.json").write_text("before", encoding="utf-8")
+    code, answer = shell("run", "double", "--input", '{"n": 1}', "--output", "out.json")
+    assert code == 0 and answer["status"] == "ok"
+    assert json.loads(Path("out.json").read_text(encoding="utf-8")) == {"result": value}
+    code, answer = shell("run", "double", "--input", '{"n": 1}', "--output", "bad\0name")
+    assert code == 1 and "cannot be written" in answer["message"]
+
+
+# The child replaces its environment, so only its descent can give it away.
+CLEARED = {
+    "at once": f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {_SLEEPER!r}], start_new_session=True, env={{}})\n{_WAIT}",
+    "through another": (
+        "import subprocess, sys, time\n"
+        f"middle = 'import subprocess, sys, time; subprocess.Popen([sys.executable, \"-c\", ' + repr({_SLEEPER!r}) + '], start_new_session=True, env={{}}); time.sleep(0.6)'\n"
+        "subprocess.Popen([sys.executable, '-c', middle], start_new_session=True, env={})\ntime.sleep(60)\n"
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions; a job object covers Windows")
+@pytest.mark.parametrize("way", CLEARED)
+def test_a_detached_child_with_its_own_environment_is_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    outcome = _execute(CLEARED[way], timeout_s=2 if way == "through another" else 20)
+    assert Path("pid").exists(), outcome.stderr
+    assert not _is_running(int(Path("pid").read_text()))
+
+
+def test_only_the_procedures_own_processes_are_ended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    monkeypatch.chdir(tmp_path)
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        _execute(DETACHED["at once"] if sys.platform != "win32" else "print(1)\n", timeout_s=10)
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+
+@pytest.mark.parametrize("secret", ["p/w\\d\"<x>&'q", "Aa+b/c=d1"])
+def test_nested_escapes_of_a_secret_are_masked(secret: str) -> None:
+    import base64
+    import html
+    from urllib.parse import quote
+
+    nested = json.dumps({"a": json.dumps({"b": json.dumps({"c": secret})})})
+    for text in (nested, html.escape(secret), json.dumps(secret).replace("/", "\\/"), json.dumps(repr(secret)), quote(quote(secret)),
+                 quote(secret, safe="+="), quote(base64.b64encode(secret.encode()).decode(), safe="")):
+        assert runner.mask(f"x {text} y", [secret]) != f"x {text} y"
+    assert runner.mask('{"ok": 1}', [""]) == '{"ok": 1}'
+
+
+def test_a_program_that_simply_fails_keeps_its_last_word() -> None:
+    outcome = _execute("import sys\nsys.stderr.write('bad token'); sys.exit(1)\n", secrets={"T": "n0t-this-one"})
+    assert outcome.stderr == "bad token"
+
+
+def test_code_and_record_cannot_be_swapped_together_during_approval(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = shell.save(effects="external")
+    store = shell.world.store
+    element_id = saved["procedure_id"]
+
+    def swap(_prompt: str) -> str:
+        other = b"print('something else')\n"
+        store.code_path(element_id, 1).write_bytes(other)
+        path = store.version_path(element_id, 1)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["content"]["code_sha256"] = sha256_hex(other)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return "double"
+
+    _at_a_terminal(monkeypatch, swap)
+    assert main(["procedure", "approve", "double"]) == 2
+
+
+@pytest.mark.parametrize("code", ["x = '\ud83d'\n", "x = " + "(" * 5000 + ")" * 5000])
+def test_hostile_code_is_refused_politely(shell: Shell, code: str) -> None:
+    assert shell.save(code=code)["code"] == "invalid_schema"
+
+
+def test_a_very_deep_schema_is_refused_politely(shell: Shell) -> None:
+    schema: dict[str, Any] = {}
+    for _ in range(400):
+        schema = {"properties": {"a": schema}}
+    assert shell.save(input_schema=schema)["code"] == "invalid_schema"
+
+
+def test_only_tasks_that_ran_a_procedure_count_as_done_with_one(shell: Shell) -> None:
+    shell.save()
+    shell.world("start_task", goal="read it")
+    shell.world("get_world_element", id="double")
+    assert shell.world("world_model_status")["episodes"]["with_procedure_rate"] == 0
+
+
+def test_the_brief_names_a_command_that_reaches_this_installation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from turbo_memory_mcp.world.command import cli_command
+
+    own = Path(sys.executable).parent / "turbo-memory-mcp"
+    for found, expected in ((str(own), "turbo-memory-mcp"), (str(tmp_path / "turbo-memory-mcp"), "-m turbo_memory_mcp"), (None, sys.executable)):
+        cli_command.cache_clear()
+        monkeypatch.setattr("shutil.which", lambda _name, found=found: found)
+        assert expected in cli_command()
+    cli_command.cache_clear()

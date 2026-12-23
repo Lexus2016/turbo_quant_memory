@@ -562,6 +562,8 @@ def build_server(
             except ValueError as exc:
                 if str(exc) != f"Unknown tool: {tool}":
                     raise
+                if kwargs.get("format") == "hook":
+                    return {}  # a hook has no use for an error; its client would show it as a failure
                 return {
                     "status": "error", "code": "server_outdated",
                     "message": "the shared tqmemory process is older than this client and has no world model",

@@ -20,6 +20,7 @@ from .schema import (
     RELATED_NOTE_SCORE,
     RETIRED,
     estimate_tokens,
+    one_line,
 )
 from .store import WorldStore
 
@@ -56,30 +57,30 @@ def related_notes(world: WorldStore, goal: str) -> list[dict[str, Any]]:
             reference for entry in world.read_index().values() if entry["status"] != RETIRED
             for reference in entry["evidence"]
         }
+        # A row with "_score" was found by its words alone and carries an invented distance: one shared
+        # word would put a note about anything into the brief.
+        scored = [
+            (1.0 - float(row.get("_distance", 1.0)), scope, row) for scope, row in rows if row.get("_score") is None
+        ]
+        notes = [
+            {
+                "id": str(row["item_id"]), "scope": scope, "title": one_line(row["title"]), "text": _body(row),
+                "updated_at": str(row["updated_at"]),
+            }
+            for score, scope, row in sorted(scored, key=lambda item: -item[0])
+            if score >= RELATED_NOTE_SCORE and f"note:{row['item_id']}" not in cited
+        ]
     except Exception:
         return []
-    # A row with "_score" was found by its words alone and carries an invented distance: one shared
-    # word would put a note about anything into the brief.
-    scored = [
-        (1.0 - float(row.get("_distance", 1.0)), scope, row) for scope, row in rows if row.get("_score") is None
-    ]
-    return [
-        {
-            "id": str(row["item_id"]), "scope": scope, "title": str(row["title"]), "text": _body(row),
-            "updated_at": str(row["updated_at"]),
-        }
-        for score, scope, row in sorted(scored, key=lambda item: -item[0])
-        if score >= RELATED_NOTE_SCORE and f"note:{row['item_id']}" not in cited
-    ]
+    # A promoted note exists in the project and in global memory; the closest copy is enough.
+    unique: dict[tuple[str, str], dict[str, Any]] = {}
+    for note in notes:
+        unique.setdefault((note["title"], note["text"]), note)
+    return list(unique.values())
 
 
 def _body(row: Mapping[str, Any]) -> str:
-    text = " ".join(str(row.get("content_summary_seed") or "").split())
-    return text.removeprefix(str(row["title"])).lstrip(" .:-")
-
-
-def _cut(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    return one_line(row.get("content_summary_seed") or "").removeprefix(one_line(row["title"])).lstrip(" .:-")
 
 
 def note_lines(notes: Sequence[Mapping[str, Any]], given: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -88,7 +89,7 @@ def note_lines(notes: Sequence[Mapping[str, Any]], given: Mapping[str, str]) -> 
     fresh = [note for note in notes if note["id"] not in given][:NOTES_IN_BRIEF]
     return [
         (note["id"], f"- [{note['updated_at'][:10]}, {note['scope']} note {note['id']}] "
-                     f"{_cut(note['title'], 120)}: {_cut(note['text'], _LINE_CHARS)}")
+                     f"{one_line(note['title'], 120)}: {one_line(note['text'], _LINE_CHARS)}")
         for note in fresh
     ]
 
@@ -100,14 +101,16 @@ def notes_to_learn(world: WorldStore, notes: Sequence[Mapping[str, Any]]) -> dic
     caller holds the world lock.
     """
 
+    from ..store import PROJECT_SCOPE
+
     offered = world.read_note_offers()
     chosen: list[dict[str, str]] = []
     for note in notes:
         past = offered.get(note["id"], {"updated_at": note["updated_at"], "times": 0})
         times = int(past["times"]) if past["updated_at"] == note["updated_at"] else 0
-        if note["scope"] != "project" or times >= NOTE_OFFERS:
+        if note["scope"] != PROJECT_SCOPE or times >= NOTE_OFFERS:
             continue
-        card = {"id": note["id"], "date": note["updated_at"][:10], "title": _cut(note["title"], 160), "text": _cut(note["text"], 500)}
+        card = {"id": note["id"], "date": note["updated_at"][:10], "title": one_line(note["title"], 160), "text": one_line(note["text"], 500)}
         block = {"ask": NOTES_ASK, "notes": [*chosen, card]}
         if estimate_tokens(json.dumps(block, ensure_ascii=False)) > LEARNING_MAX_TOKENS:
             break

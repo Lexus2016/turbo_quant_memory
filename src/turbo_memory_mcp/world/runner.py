@@ -131,7 +131,7 @@ def execute(
             for thread in (stdout, stderr, feeder):
                 thread.join(_KILL_GRACE_SECONDS)
             duration_ms = int((time.monotonic() - started) * 1000)
-            errors = _stream_text(stderr, values, killed=exit_code != 0)
+            errors = _stream_text(stderr, values, killed=exit_code is None or exit_code < 0)
             failure = None
             if exit_code is None:
                 failure = f"timed out after {timeout_s:g} s"
@@ -139,7 +139,7 @@ def execute(
                 last = errors.strip().splitlines()[-1:] or [""]
                 failure = f"exit code {exit_code}: {last[0][:300]}"
             return Outcome(
-                exit_code=exit_code, stdout=_stream_text(stdout, values, killed=exit_code != 0), stderr=errors,
+                exit_code=exit_code, stdout=_stream_text(stdout, values, killed=exit_code is None or exit_code < 0), stderr=errors,
                 stdout_truncated=stdout.truncated, failure=failure,
                 unavailable=exit_code == EXIT_SERVICE_UNAVAILABLE, duration_ms=duration_ms,
             )
@@ -161,10 +161,9 @@ class _ProcessTree:
     """A child process and every process it starts, ended together.
 
     On Windows a job object holds them all. On POSIX the process group holds
-    most; a child that leaves it is found by its parent while that lives, and
-    afterwards by ``marker``: a private folder name that every descendant
-    inherits as the last entry of PATH. macOS hides the environment of its own
-    system programs, so one of those that detaches itself twice can escape.
+    most, and ``_Lineage`` finds those that left it. What can still escape is a
+    process on macOS that detaches itself twice within a fraction of a second
+    and also replaces its environment.
     """
 
     def __init__(self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None, marker: str) -> None:
@@ -172,6 +171,7 @@ class _ProcessTree:
         if sys.platform == "win32":
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         self._marker = marker
+        self._lineage = _Lineage()  # notes which children we already have, so before the start
         marked = {**env, "PATH": os.pathsep.join([env.get("PATH", os.defpath), marker])}
         # Unbuffered: closing a buffered pipe waits for a write that another thread is blocked in.
         self._process = subprocess.Popen(
@@ -179,12 +179,12 @@ class _ProcessTree:
             env=marked, cwd=cwd, start_new_session=sys.platform != "win32", creationflags=flags,
         )
         self._job: int | None = None
-        self._seen: dict[int, str] = {}
         self._stop = threading.Event()
         self._ended = False
         if sys.platform == "win32":
             self._job = _windows_job(self._process)
         else:
+            self._lineage.follow(self._process.pid)
             threading.Thread(target=self._watch, name="tqmemory-procedure-tree", daemon=True).start()
 
     def __enter__(self) -> _ProcessTree:
@@ -226,7 +226,7 @@ class _ProcessTree:
         """Remember descendants while their parents live."""
 
         while not self._stop.wait(_TREE_POLL_SECONDS):
-            self._seen.update(_descendants(self._process.pid, self._seen))
+            self._lineage.members(quick=True)
 
     def kill(self) -> None:
         """End everything that is left. A second call does nothing."""
@@ -240,6 +240,7 @@ class _ProcessTree:
             if self._signal(self._members(), signal.SIGTERM):
                 self._kill_survivors()
         self._process.wait()
+        self._lineage.reap()
         self._ended = True
 
     def _kill_survivors(self) -> None:
@@ -255,13 +256,9 @@ class _ProcessTree:
             time.sleep(0.02)
 
     def _members(self) -> list[int]:
-        """Living descendants outside the group, told from a reused pid by their start time."""
+        """Every living descendant."""
 
-        table = _process_table()
-        self._seen.update(_descendants(self._process.pid, self._seen, table))
-        started = {pid: start for pid, _, start in table}
-        known = {pid for pid, start in self._seen.items() if started.get(pid) == start}
-        return sorted((known | _marked_processes(self._marker)) - {self._process.pid, os.getpid()})
+        return sorted((self._lineage.members() | _marked_processes(self._marker)) - {self._process.pid, os.getpid()})
 
     def _group_alive(self) -> bool:
         if sys.platform == "win32":
@@ -348,18 +345,103 @@ def _ps(columns: str, *options: str) -> list[str]:
         return []
 
 
-def _descendants(
-    root: int, known: Mapping[int, str], table: Sequence[tuple[int, int, str]] | None = None
-) -> dict[int, str]:
-    rows = _process_table() if table is None else table
-    started = {pid: start for pid, _, start in rows}
-    family = {root, *(pid for pid, start in known.items() if started.get(pid) == start)}
-    grown = True
-    while grown:
-        children = {pid for pid, parent, _ in rows if parent in family} - family
-        family |= children
-        grown = bool(children)
-    return {pid: started[pid] for pid in family - {root} if pid in started}
+class _Lineage:
+    """Descendants of one process, also after their parents are gone.
+
+    macOS keeps the unique id of the original parent with every process. Linux
+    hands orphans to the nearest ancestor that asked for them, which is this
+    process. Elsewhere a child is known only if it was seen while its parent
+    lived.
+    """
+
+    def __init__(self) -> None:
+        self._root = 0
+        self._seen: dict[int, str] = {}
+        self._ids: set[int] = set()
+        self._strangers: set[int] = set()
+        self._own: set[int] = set()
+        if sys.platform == "linux":
+            import ctypes
+
+            ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+            self._own = {pid for pid, parent, _ in _process_table() if parent == os.getpid()}
+
+    def follow(self, root: int) -> None:
+        self._root = root
+        ids = _darwin_ids(root)
+        self._ids = {ids[0]} if ids is not None else set()
+
+    def members(self, *, quick: bool = False) -> set[int]:
+        """Living descendants. ``quick`` skips processes already known to be strangers."""
+
+        family = self._darwin_family(quick) if sys.platform == "darwin" else self._table_family()
+        return family - {self._root}
+
+    def _darwin_family(self, quick: bool) -> set[int]:
+        found = []
+        for pid in _darwin_pids():
+            ids = None if quick and pid in self._strangers else _darwin_ids(pid)
+            if ids is not None:
+                found.append((*ids, pid))
+        family = set()
+        for own_id, parent_id, pid in sorted(found):  # ids only grow, so a parent comes before its child
+            if own_id in self._ids or parent_id in self._ids:
+                self._ids.add(own_id)
+                family.add(pid)
+            else:
+                self._strangers.add(pid)
+        return family
+
+    def _table_family(self) -> set[int]:
+        table = _process_table()
+        started = {pid: start for pid, _, start in table}
+        family = {self._root, *(pid for pid, start in self._seen.items() if started.get(pid) == start)}
+        if sys.platform == "linux":
+            family |= {pid for pid, parent, _ in table if parent == os.getpid() and pid not in self._own}
+        grown = True
+        while grown:
+            children = {pid for pid, parent, _ in table if parent in family} - family
+            family |= children
+            grown = bool(children)
+        self._seen.update({pid: started[pid] for pid in family - {self._root} if pid in started})
+        return family
+
+    def reap(self) -> None:
+        """Collect the exit status of orphans that were handed to this process."""
+
+        if sys.platform != "linux":
+            return
+        for pid in self._seen:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, PermissionError):
+                continue
+
+
+def _darwin_pids() -> list[int]:
+    if sys.platform != "darwin":
+        return []
+    import ctypes
+
+    library = ctypes.CDLL("/usr/lib/libproc.dylib")
+    room = library.proc_listallpids(None, 0) + 64
+    pids = (ctypes.c_int * room)()
+    count = library.proc_listallpids(pids, ctypes.sizeof(pids))
+    return [pid for pid in pids[: max(count, 0)] if pid > 0]
+
+
+def _darwin_ids(pid: int) -> tuple[int, int] | None:
+    """The unique id of a process and of the process that started it; neither is ever reused."""
+
+    if sys.platform != "darwin":
+        return None
+    import ctypes
+
+    ids = (ctypes.c_uint64 * 7)()  # struct proc_uniqidentifierinfo: a 16-byte uuid, own id, parent id, reserved
+    size = ctypes.sizeof(ids)
+    # 17 is PROC_PIDUNIQIDENTIFIERINFO
+    read = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 17, ctypes.c_uint64(0), ids, size)
+    return (int(ids[2]), int(ids[3])) if read == size else None
 
 
 def _windows_job(process: subprocess.Popen[bytes]) -> int | None:

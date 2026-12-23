@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -30,26 +31,38 @@ _CREDENTIAL_RE = re.compile(
 )
 
 
-def secret_forms(value: str) -> set[str]:
-    """The ways a program is likely to print a value: raw, quoted, URL-encoded, base64 and hex."""
+def _escaped(text: str) -> set[str]:
+    """One layer of the escaping that programs apply when they print a text."""
 
-    raw = value.encode("utf-8")
-    once = json.dumps(value)[1:-1]
-    forms = {
-        value, once, json.dumps(once)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
-        repr(raw)[2:-1], raw.hex(), raw.hex().upper(),
+    layer = {
+        json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], text.replace("/", "\\/"), repr(text)[1:-1],
+        repr(text.encode("utf-8"))[2:-1], html.escape(text), html.escape(text, quote=False),
     }
-    for encoded in (quote(value, safe=""), quote(value), quote_plus(value), quote_plus(value, safe="/")):
-        forms.update({encoded, _ESCAPE_RE.sub(lambda match: match.group(0).lower(), encoded)})
+    kept = ("", "/", "+=", "+=/")
+    for encoded in (*(quote(text, safe=safe) for safe in kept), *(quote_plus(text, safe=safe) for safe in kept)):
+        layer.update({encoded, _ESCAPE_RE.sub(lambda match: match.group(0).lower(), encoded)})
+    return layer
+
+
+def secret_forms(value: str) -> set[str]:
+    """The ways a program is likely to print a value: raw, escaped up to three times, base64 and hex."""
+
+    if not value:
+        return set()
+    raw = value.encode("utf-8")
+    forms = {raw.hex(), raw.hex().upper()}
     for encode in (base64.b64encode, base64.urlsafe_b64encode):
         text = encode(raw).decode("ascii")
-        forms.update({text, text.rstrip("=")})
+        forms.update({text, text.rstrip("="), quote(text, safe=""), quote(text)})
         # Inside a longer text, such as "user:password", the same bytes encode differently at each of
         # three offsets. These are the characters that depend on nothing but the secret.
         for offset in range(3):
             shifted = encode(b"\0" * offset + raw).decode("ascii").rstrip("=")
             whole = (offset + len(raw)) * 8 // 6
             forms.add(shifted[-(-offset * 8 // 6):whole])
+    once = _escaped(value)
+    twice = {form for text in once for form in _escaped(text)}
+    forms.update({value}, once, twice, (json.dumps(text)[1:-1] for text in twice))
     return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
 
 

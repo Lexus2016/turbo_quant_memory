@@ -13,11 +13,11 @@ import shutil
 import signal
 import sys
 import threading
-import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .world.command import cli_command
 from .world.schema import (
     DEFAULT_TIMEOUT_S,
     DEGRADED,
@@ -30,6 +30,7 @@ from .world.schema import (
     RUN_FAILED,
     RUN_OK,
     RUN_UNAVAILABLE,
+    VERIFIED,
     WorldError,
     schema_error,
 )
@@ -100,6 +101,15 @@ def _guarded(action: Any, args: argparse.Namespace) -> int:
     except WorldError as exc:
         _print({"status": "refused", **exc.payload()})
     return EXIT_REFUSED
+
+
+def _json_bytes(value: Any) -> bytes:
+    """Readable JSON; with escapes when the text holds half of a character pair, which UTF-8 cannot carry."""
+
+    try:
+        return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        return (json.dumps(value, indent=2) + "\n").encode("ascii")
 
 
 def _print(payload: Any) -> None:
@@ -197,12 +207,12 @@ def _check_startable(procedure: Mapping[str, Any]) -> None:
     content = procedure["content"]
     if not is_intact(content, procedure["code"], procedure["tests"]):
         raise Refused(
-            f"the code or tests of {procedure['key']} changed since it was tested; run `turbo-memory-mcp procedure test {procedure['key']}`"
+            f"the code or tests of {procedure['key']} changed since it was tested; run `{cli_command()} procedure test {procedure['key']}`"
         )
     if not procedure["approved"]:
         raise Refused(
             f"{procedure['key']} has external effects and version {procedure['version']} is not approved; "
-            f"the owner must run `turbo-memory-mcp procedure approve {procedure['key']}` in a terminal"
+            f"the owner must run `{cli_command()} procedure approve {procedure['key']}` in a terminal"
         )
 
 
@@ -247,7 +257,7 @@ def _record(procedure: Mapping[str, Any], *, is_test: bool, result: str, detail:
     try:
         return _change(
             "world_procedure_record", id=procedure["id"], basis=procedure["basis"], is_test=is_test, result=result,
-            detail=detail, duration_ms=outcome.duration_ms, stdout=outcome.stdout, stderr=outcome.stderr,
+            detail=detail.encode("utf-8", errors="replace").decode("utf-8"), duration_ms=outcome.duration_ms, stdout=outcome.stdout, stderr=outcome.stderr,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return {"recorded": False, "status": procedure["status"], "reason": str(exc)}
@@ -273,7 +283,7 @@ def _visible(text: str, *, keep: str = "") -> str:
     """Text safe for a terminal: control, invisible and direction characters are shown as escapes."""
 
     return "".join(
-        char if char in keep or (char.isprintable() and unicodedata.category(char) != "Cf")
+        char if char in keep or char.isprintable()
         else char.encode("unicode_escape").decode("ascii")
         for char in text
     )
@@ -289,33 +299,37 @@ def _test(args: argparse.Namespace) -> int:
     _change("world_procedure_adopt", id=args.id)
     procedure = procedures.load(world, args.id)
     _check_startable(procedure)
-    cases = json.loads(procedure["tests"])
-    report = []
+    report = _run_tests(world, procedure)
+    _print(report)
+    if report["status"] == RUN_UNAVAILABLE:
+        return EXIT_SERVICE_UNAVAILABLE
+    return EXIT_OK if report["procedure_status"] == VERIFIED else EXIT_FAILED
+
+
+def _run_tests(world: Any, procedure: Mapping[str, Any]) -> dict[str, Any]:
+    """Run every test, record the verdict and return the report."""
+
+    rows = []
     worst, reason, last = RUN_OK, "", None
-    for case in cases:
-        result, detail, output, outcome = _attempt(world, procedure, case["input"])
-        last = outcome
+    for case in json.loads(procedure["tests"]):
+        result, detail, output, last = _attempt(world, procedure, case["input"])
         if result == RUN_OK and not _same_json(output, case["expected_output"]):
             result = RUN_FAILED
             detail = (
                 f"expected {json.dumps(case['expected_output'], ensure_ascii=False)[:600]}, "
                 f"got {json.dumps(output, ensure_ascii=False)[:600]}"
             )
-        row = {"test": case["name"], "result": result, "duration_ms": outcome.duration_ms}
+        row = {"test": case["name"], "result": result, "duration_ms": last.duration_ms}
         if detail:
             row["detail"] = detail
-        report.append(row)
+        rows.append(row)
         if result == RUN_FAILED or (result != RUN_OK and worst == RUN_OK):
             worst, reason = result, f"{case['name']}: {detail}"
     recorded = _record(procedure, is_test=True, result=worst, detail=reason, outcome=last)
-    _print(
-        {"status": worst, "procedure": procedure["key"], "version": procedure["version"],
-         "procedure_status": recorded["status"], "tests": report}
-        | _unrecorded(recorded)
-    )
-    if worst == RUN_UNAVAILABLE:
-        return EXIT_SERVICE_UNAVAILABLE
-    return EXIT_OK if worst == RUN_OK and recorded["recorded"] else EXIT_FAILED
+    return {
+        "status": worst, "procedure": procedure["key"], "version": procedure["version"],
+        "procedure_status": recorded["status"], "tests": rows, **_unrecorded(recorded),
+    }
 
 
 def _read_input(argument: str) -> Any:
@@ -341,9 +355,15 @@ def _run(args: argparse.Namespace) -> int:
     world = _world()
     procedure = procedures.load(world, args.id)
     _check_startable(procedure)
-    if procedure["status"] in {DRAFT, DEGRADED}:
+    if procedure["untested"]:
+        report = _run_tests(world, procedure)
+        if report["procedure_status"] != VERIFIED:
+            _print({**report, "message": "the tests of this new version did not pass, so it was not run"})
+            return EXIT_SERVICE_UNAVAILABLE if report["status"] == RUN_UNAVAILABLE else EXIT_REFUSED
+    elif procedure["status"] in {DRAFT, DEGRADED}:
         raise Refused(
-            f"{procedure['key']} is {procedure['status']}; run `turbo-memory-mcp procedure test {procedure['key']}` first"
+            f"{procedure['key']} is {procedure['status']}: it failed or a rule it applies changed. Correct it with "
+            f"save_procedure, or run `{cli_command()} procedure test {procedure['key']}` if it is right as it is"
         )
     result, detail, output, outcome = _attempt(world, procedure, given)
     recorded = _record(procedure, is_test=False, result=result, detail=detail, outcome=outcome)
@@ -366,8 +386,8 @@ def _deliver(args: argparse.Namespace, output: Any, details: Mapping[str, Any]) 
     problem = None
     if args.output:
         try:
-            Path(args.output).write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
+            Path(args.output).write_bytes(_json_bytes(output))
+        except (OSError, ValueError) as exc:
             problem = f"the procedure succeeded, but its output cannot be written: {exc}"
     if args.output_only and problem is None:
         _print(output)
@@ -390,7 +410,7 @@ def _approve(args: argparse.Namespace) -> int:
         print(f"{procedure['key']} version {procedure['version']} is already approved.")
         return EXIT_OK
     if not procedures.is_intact(content, procedure["code"], procedure["tests"]):
-        raise Refused(f"the files of {procedure['key']} were edited; run `turbo-memory-mcp procedure test` on it first")
+        raise Refused(f"the files of {procedure['key']} were edited; run `{cli_command()} procedure test` on it first")
     # The code is shown from the very bytes whose hash is approved; the file could be swapped meanwhile.
     print(_visible(procedure["code"].decode("utf-8", errors="replace"), keep="\n\t"))
     print("-" * 72)
@@ -407,7 +427,7 @@ def _approve(args: argparse.Namespace) -> int:
     if typed != procedure["key"]:
         print("Not approved.")
         return EXIT_REFUSED
-    _change("world_procedure_approve", id=procedure["id"], version=procedure["version"])
+    _change("world_procedure_approve", id=procedure["id"], version=procedure["version"], shown=procedure["approval_hash"])
     print("Approved. Any change to the code, tests or manifest needs a new approval.")
     return EXIT_OK
 

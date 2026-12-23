@@ -32,6 +32,7 @@ from .schema import (
     RUN_RESULTS,
     VERIFIED,
     WorldError,
+    check_unicode,
     element_id_for,
     invalid,
     normalize_key,
@@ -51,6 +52,7 @@ def check_code(code: Any) -> str:
 
     if not isinstance(code, str) or not code.strip():
         raise invalid("code must be Python source text")
+    check_unicode(code, "code")
     if len(code.encode("utf-8")) > MAX_CODE_BYTES:
         raise invalid(f"code is larger than {MAX_CODE_BYTES} bytes")
     try:
@@ -263,6 +265,12 @@ def is_approved(element_id: str, entry: Mapping[str, Any], content: Mapping[str,
     return approval.get("hash") == approval_hash(element_id, int(entry["version"]), content)
 
 
+def is_untested(entry: Mapping[str, Any]) -> bool:
+    """A draft whose current version nobody has tried. A rule changed since then needs a new version, not a new try."""
+
+    return entry["status"] == DRAFT and not entry.get("outdated_by") and not any(entry["runs"].values())
+
+
 def load(world: WorldStore, ref: str) -> dict[str, Any]:
     """Everything the runner needs to check and execute one procedure."""
 
@@ -274,21 +282,23 @@ def load(world: WorldStore, ref: str) -> dict[str, Any]:
     return {
         "id": element_id, "key": entry["key"], "version": version, "status": entry["status"], "content": content,
         "approved": is_approved(element_id, entry, content), "basis": basis_of(elements, element_id, content),
+        "approval_hash": approval_hash(element_id, version, content), "untested": is_untested(entry),
         "code": world.read_code(element_id, version), "tests": world.read_tests(element_id, version),
     }
 
 
-def approve(world: WorldStore, element_id: str, version: int) -> dict[str, Any]:
-    """Record the owner's approval of the current version. The caller holds the lock."""
+def approve(world: WorldStore, element_id: str, version: int, shown: str) -> dict[str, Any]:
+    """Record the owner's approval of what the screen showed, named by its ``approval_hash``. The caller holds the lock."""
 
     elements = world.read_index()
     entry = _procedure_entry(elements, element_id)
     if int(entry["version"]) != version:
         raise WorldError(ERR_VERSION_CONFLICT, f"{entry['key']} changed while you were reading it", "Review it again.")
     content = world.current_content(elements, element_id)
-    if not is_intact(content, world.read_code(element_id, version), world.read_tests(element_id, version)):
+    intact = is_intact(content, world.read_code(element_id, version), world.read_tests(element_id, version))
+    if not intact or approval_hash(element_id, version, content) != shown:
         raise WorldError(ERR_VERSION_CONFLICT, f"the files of {entry['key']} were edited", "Test it, then review it again.")
-    entry["approval"] = {"hash": approval_hash(element_id, version, content), "at": stamp()}
+    entry["approval"] = {"hash": shown, "at": stamp()}
     entry["updated_at"] = stamp()
     world.commit_index(elements)
     return {"id": element_id, "key": entry["key"], "version": version, "status": entry["status"]}
@@ -340,6 +350,8 @@ def _note_in_episode(
         return
     episode = world.read_episode(next(iter(queue["open"])))
     mark_used(episode, element_id)
+    if element_id not in episode.setdefault("procedures_run", []):
+        episode["procedures_run"].append(element_id)
     if result == RUN_FAILED:
         episode["observations"].append(
             {"element_id": element_id, "version": entry["version"], "expected": f"{entry['key']} succeeds", "actual": detail[:500] or "failed",

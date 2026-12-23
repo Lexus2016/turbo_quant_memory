@@ -98,7 +98,7 @@ def _agent_command(args: argparse.Namespace, workspace: Path, storage: Path) -> 
     config_path = storage.parent / f"mcp-{storage.name}.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     command = [
-        "claude", "-p", (workspace / "TASK.md").read_text(encoding="utf-8"),
+        shutil.which("claude") or "claude", "-p", (workspace / "TASK.md").read_text(encoding="utf-8"),
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--no-session-persistence",
         "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", str(config_path),
@@ -159,7 +159,13 @@ def _run_session(args: argparse.Namespace, workspace: Path, storage: Path, trans
         env.pop(name)
     # `turbo-memory-mcp procedure ...` run by the agent must reach the server under test.
     env.update(_server_env(args, storage))
-    env["PATH"] = f"{Path(args.server.split()[0]).parent}{os.pathsep}{env['PATH']}"
+    # The client's shell reads ~/.zshrc, which may put another installed version first on PATH.
+    clean = storage.parent / "empty-home-config"
+    clean.mkdir(exist_ok=True)
+    env["ZDOTDIR"] = str(clean)
+    own = Path(args.server.split()[0]).parent
+    others = [item for item in env["PATH"].split(os.pathsep) if not (Path(item) / "turbo-memory-mcp").exists()]
+    env["PATH"] = os.pathsep.join([str(own), *others])
     process = subprocess.Popen(
         _agent_command(args, workspace, storage), cwd=workspace, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True,

@@ -15,7 +15,7 @@ from typing import Any
 from ..dispatch_common import _sync_with_warning, build_runtime_context
 from ..index_sync import _sync_world_change
 from ..world import procedures
-from ..world.brief import RUN_COMMAND
+from ..world.command import cli_command
 from ..world.earlier_notes import related_notes
 from ..world.episodes import (
     GOAL_EXPLICIT,
@@ -125,7 +125,7 @@ def start_task_impl(
         kind = text_field(task_type, "task_type", required=False).lower()
         budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
         ensure_no_secrets(world, [str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
-        notes = related_notes(world, text)  # searched before the lock: other sessions must not wait for it
+        notes = related_notes(world, text)  # searched before the lock that other processes wait for
         with world.lock():
             world.read_index()  # a damaged model is refused here, before an episode is opened
             if purge_is_due(world):
@@ -379,7 +379,7 @@ def save_procedure_impl(
             world.write_session(session)
         answer = {
             "procedure_id": element_id, "key": entry["key"], "version": entry["version"], "state": entry["status"],
-            "next": f"turbo-memory-mcp procedure test {entry['key']}",
+            "next": f"{cli_command()} procedure run {entry['key']} --input '<JSON>' (it tests this version first)",
         }
         warning = _sync_with_warning(lambda: _sync_world_change(world.memory, [element_id]))
         return answer if warning is None else {**answer, "warning": warning}
@@ -403,14 +403,14 @@ def adopt_procedure_impl(id: str, *, cwd: Any = None, environ: Any = None) -> di
     return _answer(action)
 
 
-def approve_procedure_impl(id: str, version: int, *, cwd: Any = None, environ: Any = None) -> dict[str, Any]:
+def approve_procedure_impl(id: str, version: int, shown: str, *, cwd: Any = None, environ: Any = None) -> dict[str, Any]:
     """Record the owner's approval of one version. For the CLI only, which asks at an interactive terminal."""
 
     world = _world(cwd, environ)
 
     def action() -> dict[str, Any]:
         with world.lock():
-            return {"approved": procedures.approve(world, id, version)}
+            return {"approved": procedures.approve(world, id, version, shown)}
 
     return _answer(action)
 
@@ -505,7 +505,7 @@ def get_world_element_impl(
             else:
                 # An agent that only wants to run it would carry the source through the rest of its session.
                 element["code"] = "left out; full=true shows code and tests, needed only to change them"
-            element["run"] = f"{RUN_COMMAND} {entry['key']} --input input.json"
+            element["run"] = f"{cli_command()} procedure run {entry['key']} --input input.json"
         _note_use(world, str(context["session"]), element_id)
         return {"element": element}
 
@@ -529,7 +529,6 @@ def world_model_status_impl(
         judged = [item for item in episodes if is_trusted(item)]
         observations = [seen for item in episodes for seen in item["observations"]]
         cutoff = now() - timedelta(days=UNCONFIRMED_STALE_DAYS)
-        procedure_ids = {key for key, entry in world.read_index().items() if entry["kind"] == KIND_PROCEDURE}
 
         def brief_of(items: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
             return [{"id": element_id, "title": entry["title"], "status": entry["status"]}
@@ -554,7 +553,7 @@ def world_model_status_impl(
                 "success_rate": _share(sum(item["outcome"] == OUTCOME_SUCCESS for item in judged), len(judged)),
                 "average_usage": _average_usage(episodes),
                 "with_procedure_rate": _share(
-                    sum(any(used in procedure_ids for used in item["used_elements"]) for item in episodes), len(episodes)
+                    sum(bool(item.get("procedures_run")) for item in episodes), len(episodes)
                 ),
             },
             "observations": {
@@ -674,7 +673,7 @@ def _tool_procedure_adopt(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) 
 
 
 def _tool_procedure_approve(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return approve_procedure_impl(str(kwargs["id"]), int(kwargs["version"]), cwd=cwd, environ=environ)
+    return approve_procedure_impl(str(kwargs["id"]), int(kwargs["version"]), str(kwargs["shown"]), cwd=cwd, environ=environ)
 
 
 def _tool_procedure_record(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:

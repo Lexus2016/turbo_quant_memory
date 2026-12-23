@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .brief import RUN_COMMAND, append_notes, build_brief, rank, unlearned_corrections
+from .brief import append_notes, build_brief, rank, unlearned_corrections
+from .command import cli_command
 from .earlier_notes import note_lines, notes_to_learn, related_notes
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
+from .procedures import is_untested
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
     DEGRADED,
@@ -30,6 +31,7 @@ from .schema import (
     RETIRED,
     WorldError,
     estimate_tokens,
+    one_line,
 )
 from .secret_guard import ensure_no_secrets
 from .store import WorldStore, enqueue, now, parse_stamp, stamp
@@ -52,15 +54,10 @@ _PROCEDURE_HINT = (
     "Write it down as a program with save_procedure(manifest, code, tests): code that performs all the mechanical steps "
     "itself (it may run the same project commands you ran, through subprocess) and prints the finished result; rule_keys "
     "of the rules it applies; tests from items already accepted. Choose the input so that you can pass the item as you "
-    "received it. Then `turbo-memory-mcp procedure test <key>`."
+    "received it."
 )
 _NUMBER_RE = re.compile(r"\d+")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
-
-
-def _clip(text: str, limit: int) -> str:
-    line = " ".join(str(text).split())
-    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
 def pending_episodes(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -110,14 +107,14 @@ def _size(block: Mapping[str, Any]) -> int:
 
 def _episode_card(episode: Mapping[str, Any], text_limit: int) -> dict[str, Any]:
     card: dict[str, Any] = {
-        "episode_id": episode["id"], "goal": _clip(episode["goal"], min(text_limit, 160)),
+        "episode_id": episode["id"], "goal": one_line(episode["goal"], min(text_limit, 160)),
         "outcome": episode["outcome"], "source": episode["outcome_source"],
     }
     if episode["feedback"]:
-        card["feedback"] = _clip(episode["feedback"], text_limit)
+        card["feedback"] = one_line(episode["feedback"], text_limit)
     mismatches = [
-        f"{item['element_id'] or 'no element'}: expected {_clip(item['expected'], text_limit // 2)}, "
-        f"got {_clip(item['actual'], text_limit // 2)}"
+        f"{item['element_id'] or 'no element'}: expected {one_line(item['expected'], text_limit // 2)}, "
+        f"got {one_line(item['actual'], text_limit // 2)}"
         for item in episode["observations"] if not item["match"]
     ]
     if mismatches:
@@ -132,41 +129,48 @@ def _step_signature(steps: Sequence[str]) -> tuple[str, ...]:
 
 
 def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
-    """Work that keeps succeeding and that no procedure covers yet, most frequent first.
+    """Work done by hand that keeps succeeding and that no procedure covers yet.
 
-    The strong sign is one sequence of steps that succeeded REPEATS_FOR_PROCEDURE
-    times. Agents rarely report steps, so as many successes of one task type that
-    a person or a check confirmed count as well. A rejected task starts the count
-    again: while reviewers still correct the work, a program would be outdated at once.
+    Two signs count: one sequence of steps that succeeded REPEATS_FOR_PROCEDURE
+    times, and as many tasks of one type that a person or a check accepted,
+    whatever steps they report. A rejection starts the count of its type again:
+    while reviewers still correct the work, a program would be outdated at once.
     """
 
-    counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
-    latest: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
-    sources: dict[tuple[str, tuple[str, ...]], set[str]] = {}
-    for episode in world.list_episodes():
+    groups: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
+    for episode in sorted(world.list_episodes(), key=lambda item: str(item["closed_at"] or item["last_activity_at"])):
+        task_type, trusted = episode["task_type"], is_trusted(episode)
         if episode["outcome"] != OUTCOME_SUCCESS:
-            if is_trusted(episode):
-                for signature in [item for item in counts if item[0] == episode["task_type"]]:
-                    del counts[signature]
+            if trusted:
+                groups = {signature: done for signature, done in groups.items() if signature[0] != task_type}
             continue
-        if not episode["steps"] and not (episode["task_type"] and is_trusted(episode)):
+        if episode.get("procedures_run"):
             continue
-        signature = (episode["task_type"], _step_signature(episode["steps"]))
-        counts[signature] += 1
-        latest[signature] = episode
-        sources.setdefault(signature, set()).add(f"episode:{episode['id']}")
+        if episode["steps"]:
+            groups.setdefault((task_type, _step_signature(episode["steps"])), []).append(episode)
+        if task_type and trusted:
+            groups.setdefault((task_type, ()), []).append(episode)
     procedures = [
         entry for entry in world.read_index().values() if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED
     ]
     covered = {task_type for entry in procedures for task_type in entry["task_types"]}
     cited = {reference for entry in procedures for reference in entry["evidence"]}
-    candidates = []
-    for (task_type, sequence), times in counts.most_common():
-        if times < REPEATS_FOR_PROCEDURE or task_type in covered or sources[(task_type, sequence)] & cited:
+    candidates: list[dict[str, Any]] = []
+    named: set[str] = set()
+    # A known sequence says more than a count, so it speaks for its task type.
+    for (task_type, sequence), done in sorted(groups.items(), key=lambda item: (not item[0][1], -len(item[1]))):
+        if len(done) < REPEATS_FOR_PROCEDURE or task_type in covered or task_type in named:
             continue
-        candidate: dict[str, Any] = {"task_type": task_type, "times": times, "hint": _PROCEDURE_HINT}
+        if cited & {f"episode:{episode['id']}" for episode in done}:
+            continue
+        candidate: dict[str, Any] = {
+            "task_type": task_type, "times": len(done), "accepted": all(is_trusted(episode) for episode in done),
+            "hint": _PROCEDURE_HINT,
+        }
         if sequence:
-            candidate["steps"] = [_clip(step, 160) for step in latest[(task_type, sequence)]["steps"][:12]]
+            candidate["steps"] = [one_line(step, 160) for step in done[-1]["steps"][:12]]
+        if task_type:
+            named.add(task_type)
         candidates.append(candidate)
     return candidates
 
@@ -184,14 +188,14 @@ def procedure_request(world: WorldStore, session: dict[str, Any], task_type: str
     asked = session.setdefault("procedure_asked", {})
     drafts = sorted(
         entry["key"] for entry in world.read_index().values()
-        if entry["kind"] == KIND_PROCEDURE and entry["status"] in {DRAFT, DEGRADED} and task_type in entry["task_types"]
+        if entry["kind"] == KIND_PROCEDURE and entry["status"] in {DRAFT, DEGRADED} and not is_untested(entry) and task_type in entry["task_types"]
     )
     if drafts:
         subject = f"draft:{','.join(drafts)}"
         request = (
             f"Procedure {', '.join(drafts)} does this work but cannot run until its tests pass. Before this task: read it "
             "with get_world_element(full=true), bring its code and tests in line with the current rules "
-            "(save_procedure with expected_version, edits, add_tests), then `turbo-memory-mcp procedure test <key>`."
+            "(save_procedure with expected_version, edits, add_tests); the next `procedure run` tests it."
         )
     else:
         work = next((item for item in repeated_work(world) if item["task_type"] == task_type), None)
@@ -199,8 +203,9 @@ def procedure_request(world: WorldStore, session: dict[str, Any], task_type: str
             return None
         subject = f"new:{task_type}"
         request = (
-            f"The last {work['times']} tasks of this type were done by hand and accepted. Before you do one more by hand: "
-            f"{work['hint']} Then do this task with one command: `{RUN_COMMAND} <key> --input '<JSON>' --output <file>`, "
+            f"The last {work['times']} tasks of this type were done by hand and "
+            f"{'accepted' if work['accepted'] else 'went the same way'}. Before you do one more by hand: "
+            f"{work['hint']} Then do this task with one command: `{cli_command()} procedure run <key> --input '<JSON>' --output <file>`, "
             "chained with && to the command that uses the file. Skip this only if the steps need judgement "
             "that code cannot make."
         )
@@ -335,7 +340,7 @@ def _safe_goal(world: WorldStore, text: Any) -> str:
         ensure_no_secrets(world, str(text))  # before the cut, which could leave most of a credential unrecognized
     except WorldError:
         return ""
-    return _clip(str(text), 600)
+    return one_line(str(text), 600)
 
 
 def begin_call(world: WorldStore, context: Mapping[str, Any]) -> dict[str, Any]:
