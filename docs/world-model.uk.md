@@ -36,7 +36,7 @@
 
 ```bash
 turbo-memory-mcp procedure test <ключ>                      # успішні тести роблять її verified
-turbo-memory-mcp procedure run <ключ> --input input.json    # або JSON у рядку, або - для stdin
+turbo-memory-mcp procedure run <ключ> --input input.json    # або JSON у рядку, або - для stdin; --output ФАЙЛ зберігає результат
 turbo-memory-mcp procedure approve <ключ>                   # зовнішні дії: власник, у терміналі
 turbo-memory-mcp procedure list
 ```

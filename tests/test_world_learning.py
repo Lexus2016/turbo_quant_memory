@@ -463,6 +463,15 @@ def test_repeated_accepted_work_asks_for_a_procedure_at_the_start_of_the_next_ta
     assert "do_first" in world.session("s4")("start_task", goal="x", task_type="publishing")
 
 
+def test_a_correction_postpones_the_request_until_the_work_settles(world: World) -> None:
+    asked = []
+    for number, outcome in enumerate(["success", "success", "failure", "success", "success", "success", "success"], 1):
+        if "do_first" in world("start_task", goal=f"package {number}", task_type="publishing"):
+            asked.append(number)
+        world("finish_task", outcome=outcome, outcome_source="check", feedback="verdict")
+    assert asked == [7]
+
+
 def test_work_only_the_agent_judged_asks_for_no_procedure(world: World) -> None:
     for number in range(5):
         assert "do_first" not in world("start_task", goal=f"note {number}", task_type="notes")

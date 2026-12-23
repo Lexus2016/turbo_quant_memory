@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .brief import build_brief, rank, unlearned_corrections
+from .brief import RUN_COMMAND, build_brief, rank, unlearned_corrections
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
@@ -49,7 +49,8 @@ _ASK = (
 _PROCEDURE_HINT = (
     "Write it down as a program with save_procedure(manifest, code, tests): code that performs all the mechanical steps "
     "itself (it may run the same project commands you ran, through subprocess) and prints the finished result; rule_keys "
-    "of the rules it applies; tests from items already accepted. Then `turbo-memory-mcp procedure test <key>`."
+    "of the rules it applies; tests from items already accepted. Choose the input so that you can pass the item as you "
+    "received it. Then `turbo-memory-mcp procedure test <key>`."
 )
 _NUMBER_RE = re.compile(r"\d+")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
@@ -133,13 +134,17 @@ def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
 
     The strong sign is one sequence of steps that succeeded REPEATS_FOR_PROCEDURE
     times. Agents rarely report steps, so as many successes of one task type that
-    a person or a check confirmed count as well.
+    a person or a check confirmed count as well. A rejected task starts the count
+    again: while reviewers still correct the work, a program would be outdated at once.
     """
 
     counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
     latest: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
     for episode in world.list_episodes():
         if episode["outcome"] != OUTCOME_SUCCESS:
+            if is_trusted(episode):
+                for signature in [item for item in counts if item[0] == episode["task_type"]]:
+                    del counts[signature]
             continue
         if not episode["steps"] and not (episode["task_type"] and is_trusted(episode)):
             continue
@@ -189,8 +194,9 @@ def procedure_request(world: WorldStore, session: dict[str, Any], task_type: str
             return None
         subject = f"new:{task_type}"
         request = (
-            f"{work['times']} tasks of this type were done by hand and accepted. Before you do one more by hand: {work['hint']} "
-            "Then do this task with `turbo-memory-mcp procedure run <key>`. Skip this only if the steps need judgement "
+            f"The last {work['times']} tasks of this type were done by hand and accepted. Before you do one more by hand: "
+            f"{work['hint']} Then do this task with one command: `{RUN_COMMAND} <key> --input '<JSON>' --output <file>`, "
+            "chained with && to the command that uses the file. Skip this only if the steps need judgement "
             "that code cannot make."
         )
     if int(asked.get(subject, 0)) >= PROCEDURE_ASKS:

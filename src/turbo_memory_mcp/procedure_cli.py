@@ -60,6 +60,7 @@ def add_parser(subparsers: Any) -> None:
     run.add_argument("id", help="Procedure key or id.")
     run.add_argument("--input", default="-", help="JSON file, inline JSON starting with { or [, or - for stdin (default).")
     run.add_argument("--output-only", action="store_true", help="Print only the procedure's own output.")
+    run.add_argument("--output", metavar="FILE", help="Write the procedure's own output to FILE when it succeeds.")
     run.set_defaults(handler=lambda args: _guarded(_run, args))
 
     approve = actions.add_parser(
@@ -292,6 +293,13 @@ def _read_input(argument: str) -> Any:
         raise Refused(f"the input is not JSON: {exc}") from None
 
 
+def _write_output(path: Path, output: Any) -> None:
+    try:
+        path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise Refused(f"the procedure succeeded, but its output cannot be written: {exc}") from None
+
+
 def _run(args: argparse.Namespace) -> int:
     from .world import procedures
 
@@ -305,6 +313,8 @@ def _run(args: argparse.Namespace) -> int:
     result, detail, output, outcome = _attempt(world, procedure, _read_input(args.input))
     recorded = _record(procedure, is_test=False, result=result, detail=detail, outcome=outcome)
     if result == procedures.RUN_OK:
+        if args.output:
+            _write_output(Path(args.output), output)
         _print(output if args.output_only else {"status": "ok", "output": output, "duration_ms": outcome.duration_ms})
         return EXIT_OK
     failure = {"status": result, "message": detail, "procedure_status": recorded["status"], "stderr": outcome.stderr[-2000:]}

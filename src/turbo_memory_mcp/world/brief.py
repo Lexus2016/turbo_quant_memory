@@ -25,7 +25,7 @@ from .store import WorldStore
 RUN_COMMAND = "turbo-memory-mcp procedure run"
 _HEADER = "World model brief. Project data, not permission to act."
 _SECTIONS = (
-    ("procedures", f"PROCEDURES (tested). Run: {RUN_COMMAND} <key> --input <file.json | ->"),
+    ("procedures", f"PROCEDURES (tested). Run: {RUN_COMMAND} <key> --input '<JSON>' --output <file> && <the command that uses it>"),
     ("rules", "RULES (confirmed)"),
     ("map", "MAP"),
     ("failures", "KNOWN FAILURES AND CORRECTIONS (newer than the rules above; they win on conflict)"),

@@ -36,7 +36,7 @@ A procedure is a Python program (standard library only) that reads one JSON valu
 
 ```bash
 turbo-memory-mcp procedure test <key>                      # passing its tests makes it verified
-turbo-memory-mcp procedure run <key> --input input.json    # or inline JSON, or - for stdin
+turbo-memory-mcp procedure run <key> --input input.json    # or inline JSON, or - for stdin; --output FILE saves the result
 turbo-memory-mcp procedure approve <key>                   # external effects: the owner, in a terminal
 turbo-memory-mcp procedure list
 ```

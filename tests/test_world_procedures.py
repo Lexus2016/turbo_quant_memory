@@ -74,6 +74,10 @@ def test_a_procedure_is_a_draft_until_its_tests_pass_then_runs(shell: Shell) -> 
     assert (code, ran["output"]) == (0, {"result": 10})
     code, bare = shell("run", "double", "--input", '{"n": 6}', "--output-only")
     assert bare == {"result": 12}
+    code, _ = shell("run", "double", "--input", '{"n": 7}', "--output", "out.json")
+    assert code == 0 and json.loads(Path("out.json").read_text(encoding="utf-8")) == {"result": 14}
+    assert shell("run", "double", "--input", '{"n": "x"}', "--output", "none.json")[0] == 2 and not Path("none.json").exists()
+    assert "cannot be written" in shell("run", "double", "--input", '{"n": 7}', "--output", "no/dir.json")[1]["message"]
 
 
 def test_input_comes_from_a_file_or_stdin(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
