@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import configparser
 import html
 import json
 import re
@@ -31,12 +32,16 @@ _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
 # Which parts of a composed secret are secrets of their own: the value decides. A name can only add secrecy,
 # never take it away, so no name can open a field that holds a key.
-_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|пароль|pass(?:es)?$", re.IGNORECASE)
+_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|(?<![a-z])pw$|пароль|pass(?:es)?$", re.IGNORECASE)
 _SECRET_NAME_RE = re.compile(
     r"secret|(?<!max)(?<!max_)(?<!min_)tokens?$|(?:api|access|private|auth)[-_ ]?keys?$", re.IGNORECASE
 )
 # password_changed, secret_docs: such a name says more, so a date or an address in it is what it seems.
-_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
+_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|(?<![a-z])pw|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
+# password_policy: {length: 8} is about passwords and holds none.
+_ABOUT_PASSWORDS_RE = re.compile(
+    r"polic|rule|setting|option|config|require|valid|reset|hash|encod|strength|length|expir|histor|hint|manager|field|form", re.IGNORECASE
+)
 _DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}|\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
 _URL_RE = re.compile(r"[a-z][a-z0-9+.:-]*://(.*)", re.DOTALL)  # also jdbc:postgresql://
@@ -67,6 +72,7 @@ _ENCLOSED = tuple(re.compile(pattern, re.DOTALL) for pattern in (
     r'"([^"]{0,8192}(?:""[^"]{0,8192}){1,2048})"', r"'([^']{0,8192}(?:''[^']{0,8192}){1,2048})'",
     r"\{([^}\n]{0,512}(?:\}\}[^}\n]{0,512}){0,64})\}", r'"""\n?(.{0,4096}?)"""', r"'''\n?(.{0,4096}?)'''",
 ))
+_XML_PAIR_RE = re.compile(r"""\b(?:key|name)=["']([^"'<>]{1,200})["'][^<>]{0,200}?\bvalue=["']([^"'<>]{1,4096})["']""", re.IGNORECASE)
 _BARE_RE = re.compile(r"""[^\s;&,"']*""")
 _AFTER_QUOTES = ("", *" \t\n;&,})]>/")
 _MORE_PAIRS_RE = re.compile(rf"""[\s;&,"'{{\[(]{_NAME}""")
@@ -82,10 +88,18 @@ _JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|,(?=\s*[}\]])', re.DOTA
 _YAML_RE = re.compile(r"^[ \t]*- |:(?:[ \t]|$)", re.MULTILINE)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
 _JSON = json.JSONDecoder(strict=False)
+_LABELS = ("name", "key")
+_NO_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[A-Za-z])(?![uUxnrt])")  # SQL01\SQLEXPRESS
+_CONTINUED_RE = re.compile(r"\\\n[ \t]*")
+_BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{4,}={1,2}")
 _MOST_CONTAINERS = 100_000
-_MOST_DOTS = 100  # a.b.c = 1 is a table for every dot
-_SWITCHES = frozenset({"true", "false", "null", "none", "yes", "no", "on", "off"})
-_PATH_RE = re.compile(r"(?:~|\.{1,2})?/[\w./-]+|[A-Za-z]:\\[\w.\\ -]+")
+_DOTTED_RE = re.compile(r"(?:[\w-]{1,64}\.){100}")  # a.b.c = 1 is a table for every dot
+# Settings and types under a name of a password, as in password: {type: string, required: true}.
+_SWITCHES = frozenset({"true", "false", "null", "none", "yes", "no", "on", "off", "string", "number", "integer", "boolean", "password"})
+# A file, a folder three levels deep, or the name of a variable that holds the password: DB_PASSWORD.
+_PATH_RE = re.compile(
+    r"(?:~|\.{1,2})?/?[\w.-]+(?:/[\w.-]+)*/[\w-]+\.[a-z]{1,5}|(?:~|\.{1,2})?(?:/[\w.-]+){3,}|[A-Za-z]:(?:\\[\w. -]+){2,}|[A-Z]+(?:_[A-Z]+)+"
+)
 _MOST_PREPARED_CHARS = 2048
 _CLOSING = " \t\n\"',;:)]}>/"
 _DEEPEST_FIELD = 8  # texts inside texts: JSON in an .env file, a connection string in it, a URL in that
@@ -94,14 +108,15 @@ _PIECES_RE = re.compile(r"""[\s"'`=;,&(){}\[\]<>\\\u00ab\u00bb\u2018-\u201f\u202
 # First only where a login or an address is divided, so that a password with other signs in it stays whole.
 _SMALL_PIECES_RES = (re.compile(r"[@:/?#|]+"), re.compile(r"[^\w+=.~-]+"))
 _RUNS_RE = re.compile(r"[^\W_]+")
-# Letters, digits and two such signs inside: Sum!mer$24 is a password, %Y%m%d is not.
-_SIGNED_RE = re.compile(r"(?=.*\d)(?=.*[^\W\d_]).*[!$%^*#].*[!$%^*#].*", re.DOTALL)
+# Letters, digits and two such signs inside: Sum!mer$24 is a password, %Y-%m-%dT%H and v2/**/*.ts are not.
+_SIGNED_RE = re.compile(r"(?=.*\d)(?=.*[^\W\d_])(?:.*(?:[!$^#]|%(?![A-Za-z(])|\*(?![*/.]))){2}.*", re.DOTALL)
 _MIN_PIECE_CHARS = 8
 # Words of prose and source code: Argon2id, 1Password, MinimumWorkingSetSize, AUTOINCREMENT.
 _LONG_NAME_RE = re.compile(r"\d?[^\W\d_]{4,24}\d{0,4}[a-z]{0,2}")
 _BETWEEN_WORDS_RE = re.compile(r"[\s,;]+")
 _AROUND_PIECES = "*+%~^$!?.,:#@|/-_"
-_AROUND_WORDS = "@#<>()\"'!?*.:"
+_AROUND_WORDS = "@#<>()\"'!?*.:^~="  # also ^18.2.0 and >=3.11
+_REFERENCE_RE = re.compile(r"@?[\w.-]+(?:/[\w.-]+)+@v?[\w.-]+")  # actions/checkout@v4
 _SEPARATORS_RE = re.compile("[-_./:'\u2019&()\\\\]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
 _PIECE_RE = re.compile(
@@ -228,6 +243,9 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 continue
             containers[place] = item
         if isinstance(item, dict):
+            label = next((part for key, part in item.items() if str(key).lower() in _LABELS and isinstance(part, str)), "")
+            if label:  # {name: DB_PASSWORD, value: x}, as containers get their environment
+                waiting.extend(_field(label, part, depth, exact=exact) for key, part in item.items() if str(key).lower() == "value")
             waiting.extend(
                 # passwords: {db: x} names passwords, password_policy: {length: 8} does not.
                 (part, str(key), in_password or _names_passwords(str(key), part), depth, exact)
@@ -244,6 +262,8 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 continue
             seen.add((text, name, in_password, exact))
             parts += _judged(text, name, in_password, declared=declared)
+            if exact and depth < _DEEPEST_FIELD and (decoded := _decoded(text)):
+                waiting.append((decoded, name, in_password, depth + 1, True))  # a Kubernetes Secret
             if isinstance(item, str) and depth < _DEEPEST_FIELD:
                 waiting += [(inner, name, in_password, depth + 1, True) for inner in (_containers(text) if exact else [])]
                 waiting += _fields(text, depth + 1)
@@ -251,7 +271,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
 
 
 def _names_passwords(name: str, part: Any) -> bool:
-    if isinstance(part, dict) and _BARE_NAME_RE.search(name) is None:
+    if isinstance(part, (dict, list)) and _ABOUT_PASSWORDS_RE.search(name) is not None:
         return False
     return _PASSWORD_NAME_RE.search(name) is not None
 
@@ -284,13 +304,14 @@ def _fields(text: str, depth: int) -> list[_Field]:
     text = text.replace("\r\n", "\n")
     fields = _logins(text, depth)
     fields += [_field(block.group(1), textwrap.dedent(block.group(2)), depth) for block in _BLOCK_RE.finditer(text)]
+    fields += [_field(pair.group(1), html.unescape(pair.group(2)), depth, exact=True) for pair in _XML_PAIR_RE.finditer(text)]
     match = _PAIR_RE.search(text)
     while match is not None:
         name, start = match.group(1), match.end()
         enclosed = [found for found in (pattern.match(text, start) for pattern in _ENCLOSED) if found is not None]
         for found in enclosed:
             inside, closing = found.group(1), text[found.end() - 1]
-            forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing)}
+            forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing), inside.replace("%%", "%"), html.unescape(inside)}
             fields += [_field(name, form, depth, exact=True) for form in forms]
         if text[start:start + 1] in ("{", "["):
             try:  # JSON says itself where it ends
@@ -298,7 +319,8 @@ def _fields(text: str, depth: int) -> list[_Field]:
             except (ValueError, RecursionError):
                 pass
         # Not behind an enclosed value but inside it: it may hold pairs, or end later than it seems to.
-        match = _PAIR_RE.search(text, _end_of_word(text, start))
+        end = _end_of_word(text, start)
+        match = _PAIR_RE.search(text, start if "=" in text[start:end] and end - start < 256 else end)  # --env=NAME=value
         if any(text[found.end():found.end() + 1] in _AFTER_QUOTES for found in enclosed):
             continue  # the quotes say where it ends
         # Nothing says where the value ends, so every reading of it counts: a password may hold any separator.
@@ -312,10 +334,9 @@ def _fields(text: str, depth: int) -> list[_Field]:
             readings.add(_COMMENT_RE.sub("", line[:following[0]] if following else line).strip())
             if len(following) <= _MOST_PAIRS and (_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name)):
                 # What looks like more pairs or a comment may belong to the password too. Not to be split again.
-                fields.append(_field(name, line, _DEEPEST_FIELD))
+                fields += [_field(name, form, _DEEPEST_FIELD) for form in {line, line.rstrip("\"'")}]
         for reading in readings:
-            quoted = len(reading) > 1 and reading[0] == reading[-1] and reading[0] in "\"'"
-            plain = reading[1:-1] if quoted else reading
+            plain = _unquoted(reading)
             fields += [_field(name, form, depth) for form in {plain, plain.rstrip("\"')]}>/")}]
     return fields
 
@@ -331,14 +352,19 @@ def _unescaped(text: str) -> str:
     if "\\" not in text:
         return text
     try:
-        return str(json.loads(f'"{text}"', strict=False))
+        read = str(json.loads(f'"{text}"', strict=False))
     except ValueError:
-        return re.sub(r"\\(.)", r"\1", _LINE_ESCAPE_RE.sub("\n", text), flags=re.DOTALL)
+        read = "\b"
+    if "\b" not in read and "\f" not in read:
+        return read
+    # Not escapes at all, as in ACME\billing.
+    return re.sub(r"\\(.)", r"\1", _LINE_ESCAPE_RE.sub("\n", text), flags=re.DOTALL)
 
 
 def _random_pieces(text: str) -> Iterator[str]:
     """The random-looking pieces of a text, whatever its format: keys, tokens, the lines of a private key."""
 
+    text = _NO_ESCAPE_RE.sub(" ", text)
     for _ in range(_ESCAPE_LAYERS):
         shown = _undone_once(_LINE_ESCAPE_RE.sub("\n", text))[0]
         if shown == text:
@@ -383,6 +409,52 @@ def _logins(text: str, depth: int) -> list[_Field]:
     return fields
 
 
+class _IniReader(configparser.RawConfigParser):
+    def optionxform(self, optionstr: str) -> str:
+        return optionstr  # names keep their case
+
+
+def _ini_secrets(text: str) -> dict[str, dict[str, str]]:
+    """What INI and .properties say under the names of passwords and secrets.
+
+    Nothing else: any line with a colon would do for a setting, a date or an address too.
+    """
+
+    whole = _CONTINUED_RE.sub("", text)  # .properties go on after a backslash
+    for form in dict.fromkeys((whole, f"[.]\n{whole}")):  # .properties and .env have no sections
+        reader = _IniReader(strict=False, default_section="\0")
+        try:
+            reader.read_string(form)
+        except configparser.MissingSectionHeaderError:
+            continue
+        except configparser.ParsingError:
+            pass  # raised after the last line; what could be read is there
+        return {
+            section: {
+                key: _unquoted(value) for key, value in reader.items(section)
+                if any(_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name) for name in (section, key))
+            }
+            for section in reader.sections()
+        }
+    return {}
+
+
+def _unquoted(text: str) -> str:
+    return text[1:-1] if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'" else text
+
+
+def _decoded(text: str) -> str:
+    """What a text in base64 says, if that is a text too."""
+
+    if _BASE64_RE.fullmatch(text) is None:
+        return ""
+    try:
+        decoded = base64.b64decode(text, validate=True).decode("utf-8").strip()
+    except ValueError:
+        return ""
+    return decoded if all(char.isprintable() or char in "\r\n\t" for char in decoded) else ""
+
+
 def _containers(text: str) -> list[Any]:
     """What the parsers of JSON, JSON with comments, TOML and YAML make of a text; empty when none can read it."""
 
@@ -394,7 +466,7 @@ def _containers(text: str) -> list[Any]:
             except (ValueError, RecursionError):
                 continue
     found: list[Any] = []
-    if "=" in text and max(line.count(".") for line in text.split("\n")) <= _MOST_DOTS:
+    if "=" in text and _DOTTED_RE.search(text) is None:
         try:
             found.append(tomllib.loads(text))
         except (ValueError, OverflowError, RecursionError):
@@ -405,6 +477,9 @@ def _containers(text: str) -> list[Any]:
             found += [item for item in yaml.load_all(text, Loader=yaml.BaseLoader) if isinstance(item, (dict, list))]
         except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
             pass
+    # A text that YAML reads is no INI, and neither is one long line.
+    if not found and ("=" in text or ":" in text) and ("\n" in text or len(text) <= 4096):
+        found.append(_ini_secrets(text))
     return found
 
 
@@ -415,6 +490,10 @@ def _is_ordinary(text: str) -> bool:
         return False
     if any(pattern.fullmatch(text) for pattern in (_NUMBER_RE, _DATE_RE, _ADDRESS_RE)):
         return True
+    if "%" in text and unquote(text) != text:
+        return _is_ordinary(unquote(text))
+    if _REFERENCE_RE.fullmatch(text):
+        return all(_is_ordinary(piece) for piece in re.split("[/@]", text) if piece)
     address = _URL_RE.fullmatch(text)
     if address is not None:
         # A webhook carries its key in the path, a link one in the query: every piece must be ordinary.
@@ -427,6 +506,10 @@ def _is_ordinary(text: str) -> bool:
 
 
 def _is_name(piece: str) -> bool:
+    if piece.isalpha() and 20 < len(piece) <= 40:  # RootManageSharedAccessKey
+        runs = _WORD_RUNS_RE.findall(piece)
+        if 2 <= len(runs) <= len(piece) // 4 and max(map(len, runs)) <= 14:
+            return True
     return _PIECE_RE.fullmatch(piece) is not None and not _looks_random(piece, 3.5)
 
 

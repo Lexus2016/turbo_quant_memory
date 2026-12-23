@@ -1973,11 +1973,11 @@ def test_the_password_of_a_connection_url_shows_nowhere(shell: Shell) -> None:
                                    "a=b;" * 16_000, "token=b&" * 8_000, "a: |\n x\n" * 8_000, "x " * 32_000, json.dumps(["a=b;c=d"] * 6_000),
                                    'a="\\"' * 13_000, "a='b " * 13_000, "a={" * 21_000, "a={}" * 16_000, "a={x}y" * 10_000, 'a="' + '"' * 60_000,
                                    "{a: " * 15_000, "[" * 60_000, '{"a": /* ' * 6_000, 'a="""' * 12_000, "\n".join(f"k{n}: value {n}" for n in range(4_000)),
-                                   '{"' + '\\"' * 32_000, " " * 60_000 + "x", "a." * 32_000 + "a = 1", "a={[" * 16_000],
+                                   '{"' + '\\"' * 32_000, " " * 60_000 + "x", "a." * 32_000 + "a = 1", "a={[" * 16_000, 'key="a" ' * 6_000, "--e=a=b " * 8_000, "[a]\nb=1\n" * 7_000],
                          ids=["pairs", "urls", "colons", "braces", "quotes", "yaml", "options", "queries", "blocks", "words", "json",
                               "escapes", "open", "nested", "empty", "groups", "doubled",
                               "flow", "lists", "comments", "triple", "yaml-valid",
-                              "json-open", "spaces", "dots", "json-bare"])
+                              "json-open", "spaces", "dots", "json-bare", "xml", "arguments", "sections"])
 def test_no_vault_value_makes_the_search_for_parts_slow(value: str) -> None:
     began = time.process_time()
     secret_parts(value, declared=True)
