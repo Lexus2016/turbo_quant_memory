@@ -10,12 +10,16 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TypeVar
 
 DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
 _POLL_SECONDS = 0.02
+_BUSY_FILE_SECONDS = 3.0
+_FILES_ARE_EXCLUSIVE = sys.platform == "win32"
+_Result = TypeVar("_Result")
 
 
 def _try_lock(fd: int) -> bool:
@@ -69,4 +73,21 @@ def exclusive_file_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_SEC
         os.close(fd)
 
 
-__all__ = ["DEFAULT_LOCK_TIMEOUT_SECONDS", "exclusive_file_lock"]
+def when_free(action: Callable[[], _Result]) -> _Result:
+    """Open or replace a file that another process may be using at this very moment.
+
+    Windows refuses to replace a file while somebody reads it, and to open one
+    that is being replaced. Both last milliseconds, so try again for a while.
+    """
+
+    deadline = time.monotonic() + _BUSY_FILE_SECONDS
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if not _FILES_ARE_EXCLUSIVE or time.monotonic() >= deadline:
+                raise
+            time.sleep(_POLL_SECONDS)
+
+
+__all__ = ["DEFAULT_LOCK_TIMEOUT_SECONDS", "exclusive_file_lock", "when_free"]

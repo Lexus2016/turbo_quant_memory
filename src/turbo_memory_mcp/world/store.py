@@ -31,7 +31,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ..file_lock import DEFAULT_LOCK_TIMEOUT_SECONDS, exclusive_file_lock
+from ..file_lock import DEFAULT_LOCK_TIMEOUT_SECONDS, exclusive_file_lock, when_free
 from ..identity import _ensure_safe_id
 from .schema import (
     CONTENT_FIELDS,
@@ -91,13 +91,12 @@ def _write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
         handle.write(text)
-    os.replace(handle.name, path)
+    when_free(lambda: os.replace(handle.name, path))
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        data = json.loads(when_free(lambda: path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None
     if not isinstance(data, dict):

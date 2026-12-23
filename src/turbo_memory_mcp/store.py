@@ -9,12 +9,14 @@ import sys
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
 
 from . import __version__
+from .file_lock import when_free
 from .identity import ProjectIdentity, _ensure_safe_id
 from .project_catalog import bound_identity, selected_identity
 
@@ -1225,8 +1227,7 @@ def _dir_has_records(path: Path) -> bool:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return json.loads(when_free(partial(path.read_text, encoding="utf-8")))
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -1266,7 +1267,7 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
             temp_path = Path(handle.name)
-        os.replace(temp_path, path)
+        when_free(partial(os.replace, temp_path, path))
     finally:
         if temp_path is not None and temp_path.exists():
             temp_path.unlink(missing_ok=True)

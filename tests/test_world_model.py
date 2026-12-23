@@ -455,6 +455,55 @@ def test_processes_adding_different_elements_lose_none(world: World) -> None:
     assert len(world.store.read_index()) == 75
 
 
+def test_a_file_in_use_delays_a_write_but_does_not_refuse_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows refuses to replace a file while another process reads it."""
+    from turbo_memory_mcp import file_lock
+
+    attempts = []
+
+    def busy_twice() -> str:
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise PermissionError("in use")
+        return "done"
+
+    monkeypatch.setattr(file_lock, "_FILES_ARE_EXCLUSIVE", True)
+    assert file_lock.when_free(busy_twice) == "done"
+    monkeypatch.setattr(file_lock, "_BUSY_FILE_SECONDS", 0.05)
+    with pytest.raises(PermissionError):
+        file_lock.when_free(lambda: (_ for _ in ()).throw(PermissionError("for good")))
+    monkeypatch.setattr(file_lock, "_FILES_ARE_EXCLUSIVE", False)
+    attempts.clear()
+    with pytest.raises(PermissionError):
+        file_lock.when_free(busy_twice)
+    assert len(attempts) == 1
+
+
+def _read_forever(path: str, stop: Any) -> None:
+    while not stop.is_set():
+        with open(path, encoding="utf-8") as handle:
+            handle.read()
+
+
+def test_a_busy_reader_does_not_make_writes_fail(world: World) -> None:
+    world.rule()
+    context = multiprocessing.get_context("spawn")
+    stop = context.Event()
+    readers = [context.Process(target=_read_forever, args=(str(world.store.index_path), stop)) for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    episode = world.reviewed("many")
+    try:
+        for number in range(60):
+            assert world("update_world_model", ops=[_create(f"busy-{number}")], episode_ids=[episode])["status"] == "ok"
+    finally:
+        stop.set()
+        for reader in readers:
+            reader.join(10)
+            reader.kill()
+    assert len(world.store.read_index()) == 61
+
+
 def test_a_lost_index_or_a_damaged_version_is_reported_as_damage(world: World) -> None:
     world.rule()
     element_id = world.rule("other")["id"]

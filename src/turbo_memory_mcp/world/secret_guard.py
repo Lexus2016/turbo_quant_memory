@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from html.entities import html5
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote
 
 from .schema import ERR_SECRET_IN_PAYLOAD, WorldError, one_line
 
@@ -22,15 +22,30 @@ _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 _ESCAPE_LAYERS = 6
 _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
-# Which fields of a JSON secret are secrets of their own: the value decides. A name can only add secrecy,
+# Which parts of a composed secret are secrets of their own: the value decides. A name can only add secrecy,
 # never take it away, so no name can open a field that holds a key.
 _PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|пароль|pass(?:es)?$", re.IGNORECASE)
-_SECRET_NAME_RE = re.compile(r"secret|(?:token|(?:api|access|private|auth)[-_ ]?key)$", re.IGNORECASE)
+_SECRET_NAME_RE = re.compile(
+    r"secret|(?<!max)(?<!max_)(?<!min_)tokens?$|(?:api|access|private|auth)[-_ ]?keys?$", re.IGNORECASE
+)
+# password_changed, secret_docs: such a name says more, so a date or an address in it is what it seems.
+_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
-_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^@\s?]*")  # no user name, no query
-_ADDRESS_RE = re.compile(rf"[^@\s:/]+@{_HOST}|{_HOST}(?::\d+)?|[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}")
-_SEPARATORS_RE = re.compile(r"[-_./:, ]+")
+_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://(.*)", re.DOTALL)
+_ADDRESS_RE = re.compile(
+    rf"[^@\s:/]+@(?:(?i:{_HOST})|localhost)|{_HOST}(?::\d+)?|[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}"
+)
+# Formats in which people get a password or a key, although every piece of it could be a word or a number:
+# Google and Apple app passwords, Safari's suggestions, bytes in hex.
+_KEY_SHAPE_RE = re.compile(
+    r"[a-z]{4}([- ]?)[a-z]{4}\1[a-z]{4}\1[a-z]{4}|(?=.*\d)(?=.*[A-Z])[A-Za-z0-9]{6}(?:-[A-Za-z0-9]{6}){2}"
+    r"|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7,}"
+)
+_LOGIN_RE = re.compile(r"://([^\s/?#@:]*)(?::([^\s/?#]*))?@")
+_LOGIN_WITH_PASSWORD_RE = re.compile(r"://[^\s/?#@]*:[^\s/?#]*@")
+_PAIR_RE = re.compile(r"""(?<![\w.-])([\w.-]+)[ \t]*(?:=|:[ \t])[ \t]*("[^"\n]*"|'[^'\n]*'|[^\s;&,"']+)""")
+_SEPARATORS_RE = re.compile("[-_./:, '\u2019&()]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
 _PIECE_RE = re.compile(
     r"\d{1,12}|\d{1,8}[a-z]{0,8}|[A-Z]{1,8}v?\d{0,4}|(?![A-Z]{13})[^\W\d_]{2,20}\d{0,6}|[a-z]\d{0,4}|(?=[a-z0-9]{1,8}$)[a-z]+\d[a-z]+\d?"
@@ -117,20 +132,28 @@ def _layouts(value: str) -> list[str]:
     for indent, separators in ((None, None), (None, (",", ":")), (2, None), (4, None)):
         for ordered in (False, True):
             texts.append(json.dumps(item, ensure_ascii=False, indent=indent, separators=separators, sort_keys=ordered))
-    return [text[1:-1].strip() if piece else text for text in texts]
+    return [_valid(text[1:-1].strip() if piece else text) for text in texts]
+
+
+def _valid(text: str) -> str:
+    """Without halves of character pairs: JSON can hold them, but no output can."""
+
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def secret_parts(value: str, *, declared: bool) -> list[str]:
-    """The fields of a JSON secret, at any depth, that are secrets of their own.
+    """The parts of a composed secret that are secrets of their own.
 
-    That is every value that does not look ordinary, and under the name of a
-    password, secret or token also one that does. Such a value of a secret that
-    nobody declared must still not be a mere word, just like a whole value.
+    Composed are JSON at any depth, connection URLs and ``name=value`` or
+    ``name: value`` lines. A part is a secret when it does not look ordinary,
+    and under the name of a password, secret or token also when it does. Such
+    a value of a secret that nobody declared must still not be a mere word,
+    just like a whole value.
     """
 
-    item = _json_of(value)[0]
     parts: list[str] = []
-    waiting: list[tuple[Any, str, bool]] = [(item, "", False)] if isinstance(item, (dict, list)) else []
+    item = _json_of(value)[0]
+    waiting = [(item, "", False)] if isinstance(item, (dict, list)) else _fields(value)
     while waiting:
         item, name, in_password = waiting.pop()
         if isinstance(item, dict):
@@ -140,23 +163,67 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
         elif isinstance(item, list):
             waiting.extend((part, name, in_password) for part in item)
         elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
-            text = (item if isinstance(item, str) else json.dumps(item)).strip()
+            text = _valid(item if isinstance(item, str) else json.dumps(item)).strip()
             if in_password or _SECRET_NAME_RE.search(name):
-                secret = not (_DATE_RE.fullmatch(text) or _URL_RE.fullmatch(text))
+                plain = _DATE_RE.fullmatch(text) or (_URL_RE.fullmatch(text) and _is_ordinary(text))
+                secret = not plain or _BARE_NAME_RE.search(name) is not None
                 least = _MIN_FORM_CHARS if declared else _least_length(text)
             else:
                 secret = not _is_ordinary(text)
                 least = _MIN_VAULT_CHARS
             if secret and len(text) >= least:
                 parts.append(text)
-    return parts
+            if isinstance(item, str):
+                inner = _json_container(text)
+                waiting.extend(_logins(text) if inner is None else [(inner, name, in_password)])
+    return list(dict.fromkeys(parts))
+
+
+def _fields(text: str) -> list[tuple[Any, str, bool]]:
+    """The named values of a text such as ``host=db password=x``, an .env file or the query of a URL."""
+
+    fields = _logins(text)
+    for match in _PAIR_RE.finditer(text):
+        name, item = match.group(1), match.group(2)
+        if item[0] == item[-1] and item[0] in "\"'":
+            item = item[1:-1]
+        fields.append((item, name, _PASSWORD_NAME_RE.search(name) is not None))
+    return fields
+
+
+def _logins(text: str) -> list[tuple[Any, str, bool]]:
+    """User names and passwords of the URLs in a text, as they are written and decoded."""
+
+    return [
+        (form, "password" if number == 2 else "", number == 2)
+        for match in _LOGIN_RE.finditer(text) for number in (1, 2) if match.group(number)
+        for form in {match.group(number), unquote(match.group(number))}
+    ]
+
+
+def _json_container(text: str) -> Any:
+    if text[:1] not in ("{", "["):
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
 
 
 def _is_ordinary(text: str) -> bool:
     """Whether a value is plainly a name, a number, a date or an address rather than a key."""
 
-    if any(pattern.fullmatch(text) for pattern in (_NUMBER_RE, _DATE_RE, _URL_RE, _ADDRESS_RE)):
+    if _KEY_SHAPE_RE.fullmatch(text):
+        return False
+    if any(pattern.fullmatch(text) for pattern in (_NUMBER_RE, _DATE_RE, _ADDRESS_RE)):
         return True
+    address = _URL_RE.fullmatch(text)
+    if address is not None:
+        # A webhook carries its key in the path, a link one in the query: every piece must be ordinary.
+        return _LOGIN_WITH_PASSWORD_RE.search(text) is None and all(
+            _is_ordinary(piece) for piece in re.split(r"[/?&=#]+", unquote(address.group(1))) if piece
+        )
+    text = text[1:] if text[:1] in ("@", "#") else text  # @studio, #deployments
     return all(_PIECE_RE.fullmatch(piece) and not _looks_random(piece, 3.5) for piece in _SEPARATORS_RE.split(text) if piece)
 
 
@@ -288,12 +355,13 @@ def masked_answer(text: str, secrets: Sequence[str]) -> tuple[Any, Any]:
 
     decoded = json.loads(text)
     view = plain_view(text)[0]
-    found = [
-        value for value in secrets
-        if any(form in text for form in secret_forms(value)) or any(form in view for form in plain_secrets([value]))
-    ]
     given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
-    for value in found:
+    for value in secrets:
+        plain = plain_secrets([value])
+        if not any(char in form for form in plain for char in ",:[]{}"):
+            continue  # what separates two values of the answer is not in this secret
+        if not any(form in view for form in plain) and not any(form in text for form in secret_forms(value)):
+            continue
         if mask(text, [value]).count(MASK) - given > json.dumps(mask_json(decoded, [value])).count(MASK) - plainly:
             return decoded, MASK
     return decoded, mask_json(decoded, secrets)

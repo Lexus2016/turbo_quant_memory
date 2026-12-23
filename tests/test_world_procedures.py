@@ -1583,10 +1583,15 @@ FIELD_NAMES = (
 KEY_LIKE = (
     "Qx7-mnoP88Lp-z3Vt", "Qx7@mno-88Lp", "P@ssw0rd!x", "kTqvRzmWpLsX", "9f86d081884c7d659a2feaa0", "sk_test_a8Kq2ZpL0x",
     "AKIAMADEUP7Q2XK9", "JNZFGIHLXWECIVVM", "SG.a8Kq2.Zp-L0x", "3f2b8c1e-77aa-4c0d-9b1f-0a1b2c3d4e5f",
+    "abcd efgh ijkl mnop", "abcdefghijklmnop", "abcd-efgh-ijkl-mnop", "huzdyq-6Tyhpe-xudnag", "43:51:43:a1:b5:fc:8b:b7:0a:3a",
+    "https://hooks.example.com/services/T0AB12CD3/B0XY98ZW7/kTqvRz7mWpLsX2nBd9QaYe4u", "https://x.example/get?sig=made7Up3Token9xQ",
+    "geNsXiqNsrlREBKD", "VvlRPPQWwlrPtG",
 )
 ORDINARY = (
     "deploy42", "orders_v2", "studio-prod-4417", "fluid-axis-428913-k3", "us-gov-west-1", "read-only-db-a", "2026-12-31",
-    "2026-12-01T10:20:30Z", "2026-12-01 10:20:30.123+02:00", "192.168.100.12", "10.0.0.5:5432", "fe80::1", "db.internal.example.com:5432",
+    "2026-12-01T10:20:30Z", "@studio", "@studio_news", "@studio/ui", "#deployments", "O'Reilly Media", "root@localhost",
+    "Jane@Example.COM", "postgresql://db.example.com:5432/orders?sslmode=require", "smtp://robot@studio.example", "00:1b:44:11:3a:b7",
+    "mongodb+srv://cluster0.ab1cd.mongodb.net/?retryWrites=true&w=majority", "2026-12-01 10:20:30.123+02:00", "192.168.100.12", "10.0.0.5:5432", "fe80::1", "db.internal.example.com:5432",
     "robot-77@studio.example", "https://oauth2.googleapis.com/token", "service_account", "SCRAM-SHA-256", "TLSv1.2", "m5.2xlarge",
     "utf8mb4_unicode_ci", "PostgreSQL", "arn:aws:rds:eu-west-1:123456789012:db:orders", "/etc/ssl/certs/ca.pem", "Головний сервер",
     "-1001234567890", "3600", "0.75", "readWrite", "postgres:16-alpine",
@@ -1608,16 +1613,77 @@ def test_an_ordinary_value_stays_usable(value: str) -> None:
 
 
 def test_a_name_adds_secrecy_to_an_ordinary_value() -> None:
-    for name in ("password", "PGPASSWORD", "password_db", "dbpassword", "db_pass", "client_secret", "пароль", "token", "apiKey"):
+    for name in ("password", "PGPASSWORD", "password_db", "dbpassword", "db_pass", "client_secret", "пароль", "token", "apiKey",
+                 "user_pwd", "db_passes", "tokens", "api_keys"):
         for value in ("hunter42", "sunshine", 482913):
             assert _parts({name: value}) == [str(value)], name
     assert _parts({"passwords": {"db": "hunter42", "changed": "2026-12-31"}}) == ["hunter42"]
-    for name in ("keyboard", "monkey", "max_tokens", "compass_heading", "token_type"):
+    for name in ("keyboard", "monkey", "max_tokens", "maxTokens", "compass_heading", "token_type"):
         assert _parts({name: "sunshine"}) == [], name
     # What nobody declared must also not be a mere word: it would be found in ordinary sentences.
     assert _parts({"password": "sunshine", "pin_secret": 482913}, declared=False) == []
     assert _parts({"password": "hunter42", "db_pass": 4829130577}, declared=False) == ["4829130577", "hunter42"]
-    assert _parts({"password_url": "https://x.example/reset"}) == []
+    assert _parts({"token": ["hunter42"], "api_keys": ["sunshine"]}) == ["sunshine", "hunter42"]
+    # Under the bare name of a secret even a date is one; a longer name says what the date is about.
+    webhook = "https://hooks.example.com/services/orders"
+    assert _parts({"password": "1990-05-17", "slack_secret": webhook}) == [webhook, "1990-05-17"]
+    assert _parts({"password_url": "https://x.example/reset", "password_changed": "2026-12-31"}, declared=False) == []
+    assert _parts({"password_url": "https://x.example/kTqvRz7mWpLsX2nB"}) == ["https://x.example/kTqvRz7mWpLsX2nB"]
+
+
+def test_half_a_character_in_a_secret_breaks_nothing() -> None:
+    value = '{"api_token": "\\ud800abcdef9"}'
+    assert runner.mask("nothing here", [value, *secret_parts(value, declared=True)]) == "nothing here"
+
+
+def test_an_answer_with_many_hidden_values_is_quick() -> None:
+    ids = [f"{number:08x}-77aa-4c0d-9b1f-{number * 7919:012x}" for number in range(600)]
+    text = json.dumps([{"id": value} for value in ids])
+    began = time.process_time()
+    assert masked_answer(text, ids)[1] == [{"id": "***"}] * 600
+    assert time.process_time() - began < 4
+
+
+PART = "Qm7x-made-up-91"
+
+
+@pytest.mark.parametrize(("value", "parts"), [
+    (f"postgres://svc-reports:{PART}@db.example.com:5432/orders?sslmode=require", {PART}),
+    ("mysql://svc:Qm7%2Fup%4091@db/x", {"Qm7%2Fup%4091", "Qm7/up@91"}),
+    ("mysql://svc:P@ssw0rd!x@db/x", {"P@ssw0rd!x"}),
+    (f"redis://:{PART}@cache:6379/0", {PART}),
+    (f"https://{PART}@git.example.com/r.git", {PART}),
+    (f"https://api.example.com/v1?api_key={PART}&region=eu-west-1", {PART}),
+    (f"host=db.example.com port=5432 user=svc-reports password={PART} dbname=orders", {PART}),
+    (f"Server=db.example.com;Database=orders;User Id=svc;Password='two words {PART}'", {f"two words {PART}"}),
+    (f'# prod\nDB_HOST=db.example.com\nexport DB_PASSWORD="sunshine"\nAPI_TOKEN={PART}\nREGION=eu-west-1\n', {"sunshine", PART}),
+    (f"db:\n  host: db.example.com\n  password: {PART}\n  port: 5432\n", {PART}),
+    (json.dumps({"SecretString": json.dumps({"user": "svc", "password": PART})}), {PART, json.dumps({"user": "svc", "password": PART})}),
+    (json.dumps({"DATABASE_URL": f"postgres://svc:{PART}@db/x"}), {PART, f"postgres://svc:{PART}@db/x"}),
+    ("Zq7'k+R=w9&Lm2/xP", set()),
+    ("the office opens at nine: ask Olena", set()),
+])
+def test_the_parts_of_a_composed_secret_are_secrets(value: str, parts: set[str]) -> None:
+    assert set(secret_parts(value, declared=True)) == parts
+
+
+def test_the_password_of_a_connection_url_shows_nowhere(shell: Shell) -> None:
+    shell.world("set_secret", name="DATABASE_URL", value=f"postgres://svc-reports:{PART}@db.example.com:5432/orders")
+    shell.save(code="import json, os, sys, urllib.parse\nurl = urllib.parse.urlparse(os.environ['DATABASE_URL'])\n"
+                    "print('login', url.password, 'refused', file=sys.stderr)\nprint(json.dumps([url.hostname, url.username, url.password]))\n",
+               output_schema={}, secrets=["DATABASE_URL"], tests=[{"input": {"n": 1}, "expected_output": 1}])
+    assert '["db.example.com", "svc-reports", "***"]' in shell("test", "double")[1]["tests"][0]["detail"]
+    assert not any(PART in path.read_text(encoding="utf-8") for path in shell.world.store.root.rglob("*") if path.is_file())
+    assert shell.world("start_task", goal=f"log in with {PART}")["code"] == "secret_in_payload"
+    assert shell.world("start_task", goal="move db.example.com, user svc-reports")["status"] == "ok"
+
+
+@pytest.mark.parametrize("value", ["a=" * 32_000, "://a:" * 13_000, "://" + "a:" * 32_000, "{" * 60_000, 'a="' * 21_000, "a: " * 21_000],
+                         ids=["pairs", "urls", "colons", "braces", "quotes", "yaml"])
+def test_no_vault_value_makes_the_search_for_parts_slow(value: str) -> None:
+    began = time.process_time()
+    secret_parts(value, declared=True)
+    assert time.process_time() - began < 1
 
 
 def test_a_region_in_the_vault_does_not_block_texts_about_it(shell: Shell) -> None:

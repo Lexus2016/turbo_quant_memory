@@ -44,11 +44,13 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
 
+from ..file_lock import when_free
 from .crypto import decrypt, encrypt, key_fingerprint
 from .keyresolver import (
     KeyResolutionMode,
@@ -121,7 +123,7 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        when_free(partial(os.replace, tmp, path))
     except Exception:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -345,7 +347,7 @@ class SecretsStore:
             return {"version": VAULT_VERSION, "entries": {}}
         meta = self._read_meta_or_empty()
         self._verify_key_fingerprint(key, mode, meta)
-        blob = self.vault_path.read_bytes()
+        blob = when_free(self.vault_path.read_bytes)
         try:
             plain = decrypt(blob, key)
         except InvalidTag as exc:
