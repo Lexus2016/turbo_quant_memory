@@ -1,6 +1,6 @@
 # Container image for the stdio MCP server.
 #
-# Glama builds this to introspect the 29 tools and to offer a deployable image;
+# Glama builds this to introspect the 37 tools and to offer a deployable image;
 # `docker build -t turbo-quant-memory . && docker run -i --rm turbo-quant-memory`
 # is the same thing by hand. The server speaks MCP over stdin/stdout, so the
 # container is meant to be driven by an MCP client, not published on a port.
