@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Restart every MCP client after the upgrade: they share one background process, and an older one does not know the new tools.
 - `server.py` is split into `mcp_app`, `dispatcher`, `index_sync` and `tools/`; its public names are still importable from `turbo_memory_mcp.server`.
 
+### Fixed
+- Windows: saving a note or a secret no longer fails with "Access is denied" when another process reads the same file at that moment; tqmemory tries again for up to three seconds.
+- Windows: vault metadata that cannot be read for a moment is no longer taken for missing. Writing it back without its salt could have locked a passphrase vault for good.
+
 ## [0.36.1] - 2026-11-09
 
 ### Fixed
