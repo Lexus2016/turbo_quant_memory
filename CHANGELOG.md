@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- World model, off by default (`TQMEMORY_WORLD_MODEL=1`): the agent turns reviewed work into confirmed rules, map nodes and tested procedures, and gets them back in a short brief at the start of a task. Eight new MCP tools, `source_filter="world"` in search, world checks in `lint_knowledge_base`. Dated rules keep their earlier text for earlier work. See `docs/world-model.md`.
+- `turbo-memory-mcp procedure test | run | approve | list` runs procedures in their own process with limits on time, output and environment; vault secrets are passed by name and masked. External effects need the owner's approval of every version.
+- `turbo-memory-mcp world list | show | rollback | retire | status` lets the owner review and undo what was learned.
+- `jsonschema` is now a direct dependency; it was already installed through the MCP SDK.
+
+### Changed
+- `server.py` is split into `mcp_app`, `dispatcher`, `index_sync` and `tools/`; its public names are still importable from `turbo_memory_mcp.server`.
+
 ## [0.36.1] - 2026-11-09
 
 ### Fixed

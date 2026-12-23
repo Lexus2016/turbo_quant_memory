@@ -157,6 +157,19 @@ Memory calls follow the selected folder; `workspace_status`, `file_history`, and
 
 When restoring a storage snapshot on another machine, project notes, global notes, labels, and encrypted secrets move with the storage root. Local folder bindings contain the old machine's absolute paths; use `select_project` by ID and rebind folders on the new machine when needed. The secrets vault also requires its original passphrase or keyring key.
 
+## World model: learn from finished work
+
+Off by default. Set `TQMEMORY_WORLD_MODEL=1` in the server's environment to turn it on.
+
+The agent then keeps what the project's work has proved: confirmed rules with their reasons, a map of tools and screens, and small tested programs. It builds this during ordinary work, without being asked to remember. A correction made on one task is in the brief of the next.
+
+* **Evidence first.** Only a person's or an automatic check's verdict confirms a rule. The agent's own opinion stays a hypothesis.
+* **Changes in time.** A rule that changes on a date keeps its earlier text for work dated before it.
+* **Procedures.** Repeated steps become a program that runs only after its tests pass, and again only while its code is unchanged. It runs with your rights: "tested" does not mean "safe".
+* **Your control.** `turbo-memory-mcp world list | show | rollback | retire`.
+
+It adds eight tools to the ones below. Details and limits: [docs/world-model.md](docs/world-model.md).
+
 ## Automatic index maintenance
 
 The primary storage-owning MCP process checks retrieval indexes immediately after startup and every six hours while it runs. It optimizes tables that have unindexed full-text rows or versions older than seven days. Work runs in the background under each project's in-process write lock; requests for that project may briefly receive a busy response while optimization holds the lock. Independent standalone or CLI writers are not covered by this lock; an optimization conflict is logged and retried on a later pass. Proxy clients and uncoordinated standalone fallback processes do not run maintenance. The source Markdown and canonical JSON notes are not changed. `turbo-memory-mcp index-status` reports table size, version age, and full-text coverage without modifying data.
@@ -186,6 +199,7 @@ The first full sync of a legacy table re-embeds its rows once. Later full syncs 
 | [TECHNICAL_SPEC.md](TECHNICAL_SPEC.md) | Architecture and storage format |
 | [docs/features.md](docs/features.md) | Retrieval, graph, tiers, embedder, FTS language |
 | [docs/secrets-vault.md](docs/secrets-vault.md) | Vault setup, threat model, FAQ |
+| [docs/world-model.md](docs/world-model.md) | World model: rules, procedures, learning loop, limits |
 | [docs/hermes.md](docs/hermes.md) | Hermes gateway setup and troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 
