@@ -7,11 +7,16 @@ import html
 import json
 import re
 import textwrap
+import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from datetime import date
+from datetime import time as clock
 from html.entities import html5
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus, unquote
+
+import yaml
 
 from .schema import ERR_SECRET_IN_PAYLOAD, WorldError, one_line
 
@@ -32,11 +37,15 @@ _SECRET_NAME_RE = re.compile(
 )
 # password_changed, secret_docs: such a name says more, so a date or an address in it is what it seems.
 _BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
-_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
+_DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}|\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
 _URL_RE = re.compile(r"[a-z][a-z0-9+.:-]*://(.*)", re.DOTALL)  # also jdbc:postgresql://
 _ADDRESS_RE = re.compile(
     rf"[^@\s:/]+@(?:(?i:{_HOST})|localhost)|{_HOST}(?::\d+)?|\[?[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}(?:\]:\d+)?"
+)
+# An address to a person who reads it: 10.0.0.5:8200, localhost:5432, Vault.Example.com. Such a value must look ordinary too.
+_ANY_ADDRESS_RE = re.compile(
+    r"\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?|localhost(?::\d{1,5})?|(?:[A-Za-z0-9-]+\.){2,}[A-Za-z]{2,24}(?::\d{1,5})?"
 )
 # Formats in which people get a password or a key, although every piece of it could be a word or a number:
 # Google and Apple app passwords, Safari's suggestions, bytes in hex.
@@ -56,25 +65,29 @@ _ENCLOSED = tuple(re.compile(pattern, re.DOTALL) for pattern in (
     r'"([^"]{0,8192})"', r"'([^']{0,8192})'", r"\{([^{}\n]{0,8192})\}",
     r'"([^"\\]{0,8192}(?:\\.[^"\\]{0,8192}){1,2048})"', r"'([^'\\]{0,8192}(?:\\.[^'\\]{0,8192}){1,2048})'",
     r'"([^"]{0,8192}(?:""[^"]{0,8192}){1,2048})"', r"'([^']{0,8192}(?:''[^']{0,8192}){1,2048})'",
-    r"\{([^{}\n]{0,512}(?:\}\}[^{}\n]{0,512}){1,64})\}",
+    r"\{([^}\n]{0,512}(?:\}\}[^}\n]{0,512}){0,64})\}", r'"""\n?(.{0,4096}?)"""', r"'''\n?(.{0,4096}?)'''",
 ))
 _BARE_RE = re.compile(r"""[^\s;&,"']*""")
 _AFTER_QUOTES = ("", *" \t\n;&,})]>/")
-_MORE_PAIRS_RE = re.compile(rf"""[\s;&,"']{_NAME}""")
+_MORE_PAIRS_RE = re.compile(rf"""[\s;&,"'{{\[(]{_NAME}""")
 _MOST_PAIRS = 4  # a password that looks like more pairs than that is a line of pairs
 # Where an unquoted value may end: with the line, at a semicolon, at an ampersand, at a space.
 _READINGS = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,4096}", r"[^;\n]{1,4096}", r"[^&\s]{1,4096}", r"\S{1,4096}"))
 _BLOCK_HEAD = r"(?<![\w.-])([\w.-]+):[ \t]*[|>][-+\d]*[ \t]*(?:#[^\n]*)?\n"
-_BLOCK_RES = (
-    # To the first line indented less than the first one, and, for an unusual first line, every indented line.
-    re.compile(_BLOCK_HEAD + r"((?:[ \t]*\n)*([ \t]+)[^\n]*(?:\n(?:\3[^\n]*|[ \t]*(?=\n)))*)"),
-    re.compile(_BLOCK_HEAD + r"((?:[ \t]*\n|[ \t]+[^\n]*(?:\n|$))+)"),
-)
+# To the first line indented less than the first one.
+_BLOCK_RE = re.compile(_BLOCK_HEAD + r"((?:[ \t]*\n)*([ \t]+)[^\n]*(?:\n(?:\3[^\n]*|[ \t]*(?=\n)))*)")
+# What JSON with comments has and JSON has not. Texts are matched to be left alone.
+_JSON_COMMENT_RE = re.compile(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.{0,8192}?\*/', re.DOTALL)
+_JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])', re.DOTALL)
+_YAML_RE = re.compile(r"^[ \t]*(?:- |[^\n]*?:(?:[ \t]|$))", re.MULTILINE)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
+_MOST_CONTAINERS = 100_000
+_MOST_PREPARED_CHARS = 2048
+_CLOSING = " \t\n\"',;:)]}>/"
 _DEEPEST_FIELD = 8  # texts inside texts: JSON in an .env file, a connection string in it, a URL in that
 # Between the pieces of a text in any format, and inside such a piece.
 _PIECES_RE = re.compile(r"""[\s"'`=;,&(){}\[\]<>\\]+""")
-_SMALL_PIECES_RE = re.compile(r"[@:/?#|]+")
+_SMALL_PIECES_RE = re.compile(r"[^\w+=.~-]+")
 _RUNS_RE = re.compile(r"[^\W_]+")
 _MIN_PIECE_CHARS = 8
 # Words of prose and source code: Argon2id, 1Password, MinimumWorkingSetSize, AUTOINCREMENT.
@@ -192,38 +205,57 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
 
     parts: list[str] = list(_random_pieces(value))
     item = _json_of(value)[0]
-    waiting = [(item, "", False, 0)] if isinstance(item, (dict, list, str)) else _fields(value, 1)
-    seen = set()
+    waiting: list[_Field]
+    if isinstance(item, (dict, list, str)):
+        waiting = [(item, "", False, 0, True)]
+    else:
+        waiting = [*((inner, "", False, 1, True) for inner in _containers(value)), *_fields(value, 1)]
+    seen: set[tuple[str, str, bool]] = set()
+    containers: dict[tuple[int, str, bool], Any] = {}
     while waiting:
-        item, name, in_password, depth = waiting.pop()
+        item, name, in_password, depth, exact = waiting.pop()
+        if isinstance(item, (dict, list)):
+            # YAML can name a part and use it many times, even inside itself. Kept, so that no id is given twice.
+            place = (id(item), name, in_password)
+            if place in containers or len(containers) >= _MOST_CONTAINERS:
+                continue
+            containers[place] = item
         if isinstance(item, dict):
             waiting.extend(
-                (part, key, in_password or _PASSWORD_NAME_RE.search(key) is not None, depth) for key, part in item.items()
+                (part, str(key), in_password or _PASSWORD_NAME_RE.search(str(key)) is not None, depth, exact)
+                for key, part in item.items()
             )
         elif isinstance(item, list):
-            waiting.extend((part, name, in_password, depth) for part in item)
-        elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
-            text = _valid(item if isinstance(item, str) else json.dumps(item)).strip()
+            waiting.extend((part, name, in_password, depth, exact) for part in item)
+        elif isinstance(item, (str, int, float, date, clock)) and not isinstance(item, bool):
+            text = _valid(item if isinstance(item, str) else str(item)).strip()
             if (text, name, in_password) in seen:
                 continue
             seen.add((text, name, in_password))
-            if in_password or _SECRET_NAME_RE.search(name):
-                plain = _is_ordinary(text) and any(kind.fullmatch(text) for kind in (_DATE_RE, _URL_RE, _ADDRESS_RE))
-                secret = not plain or _BARE_NAME_RE.search(name) is not None
-                least = _MIN_FORM_CHARS if declared else _least_length(text)
-            else:
-                secret = not _is_ordinary(text)
-                least = _MIN_VAULT_CHARS
-            if secret and len(text) >= least:
-                parts.append(text)
+            parts += _judged(text, name, in_password, declared=declared)
             if isinstance(item, str) and depth < _DEEPEST_FIELD:
-                inner = _json_container(text)
-                waiting.extend(_fields(text, depth + 1) if inner is None else [(inner, name, in_password, depth + 1)])
+                waiting += [(inner, name, in_password, depth + 1, True) for inner in (_containers(text) if exact else [])]
+                waiting += _fields(text, depth + 1)
     return list(dict.fromkeys(parts))
 
 
-# A value, its name, whether that or a name above it says "password", and how many texts it was taken out of.
-_Field = tuple[Any, str, bool, int]
+def _judged(text: str, name: str, in_password: bool, *, declared: bool) -> list[str]:
+    """``text`` if it is a secret under this name, and nothing otherwise."""
+
+    if in_password or _SECRET_NAME_RE.search(name):
+        plain = _is_ordinary(text) and any(kind.fullmatch(text) for kind in (_DATE_RE, _URL_RE, _ADDRESS_RE, _ANY_ADDRESS_RE))
+        secret = not plain or _BARE_NAME_RE.search(name) is not None
+        # A longer reading may end in the sign that closes the value: that makes no secret of a mere word.
+        least = _MIN_FORM_CHARS if declared else _least_length(text.rstrip(_CLOSING))
+    else:
+        secret = not _is_ordinary(text)
+        least = _MIN_VAULT_CHARS
+    return [text] if secret and len(text) >= least else []
+
+
+# A value, its name, whether that or a name above it says "password", how many texts it was taken out of,
+# and whether it is known where it ends. Only such a value is worth a parser.
+_Field = tuple[Any, str, bool, int, bool]
 
 
 def _fields(text: str, depth: int) -> list[_Field]:
@@ -231,8 +263,7 @@ def _fields(text: str, depth: int) -> list[_Field]:
 
     text = text.replace("\r\n", "\n")
     fields = _logins(text, depth)
-    for pattern in _BLOCK_RES:
-        fields += [_field(block.group(1), textwrap.dedent(block.group(2)), depth) for block in pattern.finditer(text)]
+    fields += [_field(block.group(1), textwrap.dedent(block.group(2)), depth) for block in _BLOCK_RE.finditer(text)]
     match = _PAIR_RE.search(text)
     while match is not None:
         name, start = match.group(1), match.end()
@@ -240,7 +271,7 @@ def _fields(text: str, depth: int) -> list[_Field]:
         for found in enclosed:
             inside, closing = found.group(1), text[found.end() - 1]
             forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing)}
-            fields += [_field(name, form, depth) for form in forms]
+            fields += [_field(name, form, depth, exact=True) for form in forms]
         # Not behind an enclosed value but inside it: it may hold pairs, or end later than it seems to.
         match = _PAIR_RE.search(text, _end_of_word(text, start))
         if any(text[found.end():found.end() + 1] in _AFTER_QUOTES for found in enclosed):
@@ -290,8 +321,9 @@ def _random_pieces(text: str) -> Iterator[str]:
         text = shown
     for piece in dict.fromkeys(_PIECES_RE.split(text)):
         if _is_random_piece(piece):
-            yield piece
-            yield from filter(_is_random_piece, _SMALL_PIECES_RE.split(piece))
+            # With the signs around it, which a password may begin or end with, and without them.
+            for part in (piece, *_SMALL_PIECES_RE.split(piece), *_RUNS_RE.findall(piece)):
+                yield from filter(_is_random_piece, dict.fromkeys((part, part.strip(_AROUND_PIECES))))
 
 
 def _is_random_piece(piece: str) -> bool:
@@ -305,8 +337,8 @@ def _is_random_piece(piece: str) -> bool:
     )
 
 
-def _field(name: str, item: str, depth: int) -> _Field:
-    return item, name, _PASSWORD_NAME_RE.search(name) is not None, depth
+def _field(name: str, item: str, depth: int, *, exact: bool = False) -> _Field:
+    return item, name, _PASSWORD_NAME_RE.search(name) is not None, depth, exact
 
 
 def _logins(text: str, depth: int) -> list[_Field]:
@@ -315,7 +347,7 @@ def _logins(text: str, depth: int) -> list[_Field]:
     fields: list[_Field] = []
     for match in _LOGIN_RE.finditer(text):
         user, password = match.group(1), match.group(2) or ""
-        fields += [(form, "", False, depth) for form in {user, unquote(user)}]
+        fields += [(form, "", False, depth, False) for form in {user, unquote(user)}]
         fields += [_field("password", form, depth) for form in {password, unquote(password)}]
     for match in _LOOSE_LOGIN_RE.finditer(text):
         password = match.group(2)
@@ -325,13 +357,29 @@ def _logins(text: str, depth: int) -> list[_Field]:
     return fields
 
 
-def _json_container(text: str) -> Any:
-    if text[:1] not in ("{", "["):
-        return None
-    try:
-        return json.loads(text)
-    except (ValueError, RecursionError):
-        return None
+def _containers(text: str) -> list[Any]:
+    """What the parsers of JSON, JSON with comments, TOML and YAML make of a text; empty when none can read it."""
+
+    if text[:1] in ("{", "["):
+        plain = _JSON_COMMENT_RE.sub(r"\1", text)
+        for form in (text, _JSON_COMMA_RE.sub(r"\1", plain)):
+            try:
+                return [json.loads(form, strict=False)]
+            except (ValueError, RecursionError):
+                continue
+    found: list[Any] = []
+    if "=" in text:
+        try:
+            found.append(tomllib.loads(text))
+        except (ValueError, RecursionError):
+            pass
+    if _YAML_RE.search(text) is not None or text[:1] in ("{", "["):
+        try:
+            # Every value stays the text it is written as. In Python, not in C, where deep nesting is not caught.
+            found += [item for item in yaml.load_all(text, Loader=yaml.BaseLoader) if isinstance(item, (dict, list))]
+        except (yaml.YAMLError, ValueError, RecursionError):
+            pass
+    return found
 
 
 def _is_ordinary(text: str) -> bool:
@@ -372,9 +420,11 @@ def secret_forms(value: str) -> set[str]:
     forms = _encoded(value)
     for text in list(forms):
         forms.update({quote(text, safe=""), quote(text), text.replace("/", "\\/")})
-    once = _escaped(value)
-    twice = {form for text in once for form in _escaped(text)}
-    forms.update({value}, once, twice, (json.dumps(text)[1:-1] for text in twice))
+    forms.update({value}, _escaped(value))
+    if len(value) <= _MOST_PREPARED_CHARS:
+        # A longer one takes seconds to prepare in every form; plain_view finds it below these escapes as well.
+        twice = {form for text in _escaped(value) for form in _escaped(text)}
+        forms.update(twice, (json.dumps(text)[1:-1] for text in twice))
     return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
 
 
@@ -485,7 +535,10 @@ def masked_answer(text: str, secrets: Sequence[str]) -> tuple[Any, Any]:
     decoded = json.loads(text)
     view = plain_view(text)[0]
     given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
+    known = {value.strip() for value in secrets}
     for value in secrets:
+        if value.strip() != value.strip(_CLOSING) and value.strip(_CLOSING) in known:
+            continue  # the same secret with the sign that closed it in the vault; it is cut out without that sign
         plain = plain_secrets([value])
         if not any(char in form for form in plain for char in ",:[]{}\""):
             continue  # what separates two values of the answer is not in this secret

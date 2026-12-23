@@ -1737,12 +1737,15 @@ FORMATS = (
     'url = "postgres://svc:%s@db.example.com/x"', "postgres://svc:%s@db.example.com:5432/x?sslmode=require", "https://x.example/?token=%s&a=b",
     '{\n  // local\n  "password": "%s",\n}', '{"user":"svc","password":"%s",}', "password: |\n  %s\nnext: 1", "password: |2-  # note\r\n  %s\r\n\r\nnext: 1",
     "stringData:\n  password: |\n    %s\n  user: svc\n", "stringData:\n  password: >-\n\n    %s\n\n  user: svc\nkind: Secret\n",
+    "passwords:\n  - '%s'\n  - other\n", "password: !!str '%s'\nport: 1\n", "password: &main '%s'\ncopy: *main\n", "db:\n  password:\n    '%s'\n  user: svc\n",
+    "passwords: {db: '%s'}\nport: 1\n", "a: 1\n---\npasswords:\n  db: '%s'\n", 'password = """%s"""\nport = 1', "password = '''\n%s'''\nport = 1",
+    '[passwords]\ndb = "%s"\n', '{\n  // local\n  "passwords": ["%s", "other"],\n}', '{/* c */ "password":\n  "%s",\n}',
     'CFG="{\\"user\\": \\"svc\\", \\"password\\": \\"%s\\"}"', "['user' => 'svc', 'password' => '%s']", 'CFG={"user":"svc","password":"%s"}',
 )
 
 
 @pytest.mark.parametrize("form", FORMATS)
-@pytest.mark.parametrize("password", ["Summer2024", "48291305", "sunshine", "k3v9xq2p", "Qm7xZk91pLw", "Kq&vR2xLm9Zt7", "a+b=c/d%e!f*g^h~i", "Summer}2024"])
+@pytest.mark.parametrize("password", ["Summer2024", "48291305", "sunshine", "k3v9xq2p", "Qm7xZk91pLw", "Kq&vR2xLm9Zt7", "a+b=c/d%e!f*g^h~i", "Summer}2024", "Summer{2024"])
 def test_every_password_is_found_in_every_format(form: str, password: str) -> None:
     from urllib.parse import quote
 
@@ -1773,9 +1776,12 @@ def test_a_password_with_an_escaped_quote_is_found(form: str, password: str) -> 
 
 
 @pytest.mark.parametrize("pair", ["PASSWORD_RESET_EMAIL=help@studio.example", "SECRET_MANAGER_HOST=vault.example.com",
-                                  "X_PASSWORD_HOST=db.example.com:5432", "password_changed: 2026-12-31"])
+                                  "X_PASSWORD_HOST=db.example.com:5432", "password_changed: 2026-12-31",
+                                  "SECRET_SERVICE_HOST=192.168.10.25", "SECRET_SERVICE_HOST=10.0.0.5:8200", "SECRET_SERVICE_HOST=localhost:5432",
+                                  "SECRET_SERVICE_HOST=Vault.Example.com", "password_changed: 01.12.2026"])
 def test_an_address_stays_visible_where_the_name_says_more(pair: str) -> None:
-    text = "open help@studio.example at vault.example.com and db.example.com:5432 by 2026-12-31"
+    text = "open help@studio.example at vault.example.com, Vault.Example.com and db.example.com:5432 by 2026-12-31 or 01.12.2026"
+    text += ", 192.168.10.25 10.0.0.5:8200 localhost:5432"
     assert runner.mask(text, secret_parts(pair, declared=True)) == text
     bare = secret_parts("PASSWORD=help@studio.example", declared=True)
     assert "help@studio.example" in bare
@@ -1785,6 +1791,47 @@ def test_a_password_with_doubled_signs_is_found() -> None:
     for value, password in (('Server=db;Password="Summer""2024";X=1', 'Summer"2024'), ("password='Summer''2024'", "Summer'2024"),
                             ("Driver={SQL Server};PWD={Summer}}2024};UID=sa", "Summer}2024")):
         assert _shown(value, password) == "= *** = db.example.com", value
+
+
+@pytest.mark.parametrize("text", ["The staging key is %s.", "Key: **%s** (rotate in May)", "\u041a\u043b\u044e\u0447 \u00ab%s\u00bb", "~~%s~~", "__%s__ x",
+                                  "\u201c%s\u201d, ok", "use \u2014%s\u2026", "ask svc@%s: now", '{"note": "Use %s. Ask Olena."}'])
+@pytest.mark.parametrize("key", ["8f3ac1d97be24605a1c7e9d2b46f0813", "3f0c9a52-7d1e-4b86-9c2f-5a7be01d4c39", "Zp4Rk8vWq2Tn6Yx1Bm5Hc9Jd3Ls7Gf0A"])
+def test_a_key_is_found_in_prose_whatever_signs_touch_it(text: str, key: str) -> None:
+    assert _shown(text % key, key) == "= *** = db.example.com"
+
+
+@pytest.mark.parametrize("value", ['cs: "Server=db.example.com;User Id=sa;Password=Summer2024"', 'Environment="DB_PASSWORD=Summer2024"',
+                                   'environment:\n  - "POSTGRES_PASSWORD=Summer2024"\n'])
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_closing_quote_of_the_vault_costs_no_answer(value: str, declared: bool) -> None:
+    answer = json.dumps({"dsn": "u=svc;p=Summer2024", "rows": [5, 7], "host": "db.example.com"})
+    masked = masked_answer(answer, [value, *secret_parts(value, declared=declared)])[1]
+    assert masked == {"dsn": "u=svc;p=***", "rows": [5, 7], "host": "db.example.com"}
+
+
+def test_a_long_secret_is_masked_below_several_escapes_and_soon() -> None:
+    from html import escape
+    from urllib.parse import quote
+
+    secret = json.dumps({"private_key": PEM, "note": "it's <a> & b/c"})
+    for encode in (json.dumps, repr, escape, quote):
+        for outer in (json.dumps, quote, escape):
+            shown = runner.mask(f"x {outer(encode(secret))} y", [secret])
+            assert "***" in shown and len(shown) < 60, (encode, outer)
+    value = "a={}" * 16_000
+    began = time.process_time()
+    masked_answer(json.dumps({"t": "Summer2024 text a: b " * 3_000}), [value, *secret_parts(value, declared=True)])
+    assert time.process_time() - began < 8
+
+
+def test_the_quote_that_closes_a_word_makes_no_secret_of_it() -> None:
+    assert secret_parts("say 'x password=sunshine'", declared=False) == []
+
+
+def test_a_yaml_text_that_repeats_itself_without_end_is_read_once() -> None:
+    bomb = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(f"b{n}: &b{n} [{', '.join([f'*b{n - 1}' if n else '*a'] * 9)}]\n" for n in range(12))
+    assert secret_parts(bomb + f"password: {PART}\n", declared=True)[-1:] and _shown(bomb + f"password: {PART}\n", PART) == "= *** = db.example.com"
+    assert _shown(f"a: &a [*a, 1]\npassword: {PART}\n", PART) == "= *** = db.example.com"
 
 
 def test_a_passphrase_ends_at_a_comment_or_with_its_block() -> None:
@@ -1896,9 +1943,11 @@ def test_the_password_of_a_connection_url_shows_nowhere(shell: Shell) -> None:
 
 @pytest.mark.parametrize("value", ["a=" * 32_000, "://a:" * 13_000, "://" + "a:" * 32_000, "{" * 60_000, 'a="' * 7_000, "a: " * 21_000,
                                    "a=b;" * 16_000, "token=b&" * 8_000, "a: |\n x\n" * 8_000, "x " * 32_000, json.dumps(["a=b;c=d"] * 6_000),
-                                   'a="\\"' * 13_000, "a='b " * 13_000, "a={" * 21_000, "a={}" * 16_000, "a={x}y" * 10_000, 'a="' + '"' * 60_000],
+                                   'a="\\"' * 13_000, "a='b " * 13_000, "a={" * 21_000, "a={}" * 16_000, "a={x}y" * 10_000, 'a="' + '"' * 60_000,
+                                   "{a: " * 15_000, "[" * 60_000, '{"a": /* ' * 6_000, 'a="""' * 12_000, "\n".join(f"k{n}: value {n}" for n in range(4_000))],
                          ids=["pairs", "urls", "colons", "braces", "quotes", "yaml", "options", "queries", "blocks", "words", "json",
-                              "escapes", "open", "nested", "empty", "groups", "doubled"])
+                              "escapes", "open", "nested", "empty", "groups", "doubled",
+                              "flow", "lists", "comments", "triple", "yaml-valid"])
 def test_no_vault_value_makes_the_search_for_parts_slow(value: str) -> None:
     began = time.process_time()
     secret_parts(value, declared=True)
