@@ -45,20 +45,42 @@ _KEY_SHAPE_RE = re.compile(
     r"|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7,}"
 )
 _LOGIN_RE = re.compile(r"://([^\s/?#@:]*)(?::([^\s/?#]*))?@")
-# Drivers also take a password with a raw "/", "?" or "#". What starts like ":443/" is a port.
-_LOOSE_LOGIN_RE = re.compile(r"://([^\s/?#@:]*):(?!\d{2,5}/)([^\s\"']{1,500})@")
-# name= or name: with a space; after a quoted name, as in JSON, the space may be missing.
-_NAME = r"""([\w.-]+)(?:["'][ \t]*[:=]|[ \t]*(?:=|:[ \t]))"""
-_PAIR_RE = re.compile(rf"""(?<![\w.-]){_NAME}[ \t]*(?P<value>"([^"]*)"|'([^']*)'|\{{([^{{}}\n]*)\}}|([^\s;&,"']*))""")
+# Drivers also take a password with a raw "/", "?" or "#". What starts like ":443/" and
+# goes on as a path to "/@" is a port.
+_LOOSE_LOGIN_RE = re.compile(r"://([^\s/?#@:]*):(?!\d{2,5}/(?:[^\s\"']*/)?@)([^\s\"']{1,500})@")
+# name= or name: with a space; after a quoted name, as in JSON, the space may be missing. Also name => "value".
+_NAME = r"""([\w.-]+)(?:["'][ \t]*(?:=>?|:)|[ \t]*(?:=(?:>(?=[ \t]*["']))?|:[ \t]))"""
+_PAIR_RE = re.compile(rf"(?<![\w.-]){_NAME}[ \t]*")
+# How a value may be enclosed. A format escapes its own sign with a backslash, by doubling it, or not at all.
+_ENCLOSED = tuple(re.compile(pattern, re.DOTALL) for pattern in (
+    r'"([^"]{0,8192})"', r"'([^']{0,8192})'", r"\{([^{}\n]{0,8192})\}",
+    r'"([^"\\]{0,8192}(?:\\.[^"\\]{0,8192}){1,2048})"', r"'([^'\\]{0,8192}(?:\\.[^'\\]{0,8192}){1,2048})'",
+    r'"([^"]{0,8192}(?:""[^"]{0,8192}){1,2048})"', r"'([^']{0,8192}(?:''[^']{0,8192}){1,2048})'",
+    r"\{([^{}\n]{0,512}(?:\}\}[^{}\n]{0,512}){1,64})\}",
+))
+_BARE_RE = re.compile(r"""[^\s;&,"']*""")
 _AFTER_QUOTES = ("", *" \t\n;&,})]>/")
 _MORE_PAIRS_RE = re.compile(rf"""[\s;&,"']{_NAME}""")
 _MOST_PAIRS = 4  # a password that looks like more pairs than that is a line of pairs
 # Where an unquoted value may end: with the line, at a semicolon, at an ampersand, at a space.
-_READINGS = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,1024}", r"[^;\n]{1,1024}", r"[^&\s]{1,1024}", r"\S{1,1024}"))
-_BLOCK_RE = re.compile(r"(?<![\w.-])([\w.-]+):[ \t]*[|>][-+\d]*[ \t]*(?:#[^\n]*)?\n((?:[ \t]*\n|[ \t]+[^\n]*(?:\n|$))+)")
+_READINGS = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,4096}", r"[^;\n]{1,4096}", r"[^&\s]{1,4096}", r"\S{1,4096}"))
+_BLOCK_HEAD = r"(?<![\w.-])([\w.-]+):[ \t]*[|>][-+\d]*[ \t]*(?:#[^\n]*)?\n"
+_BLOCK_RES = (
+    # To the first line indented less than the first one, and, for an unusual first line, every indented line.
+    re.compile(_BLOCK_HEAD + r"((?:[ \t]*\n)*([ \t]+)[^\n]*(?:\n(?:\3[^\n]*|[ \t]*(?=\n)))*)"),
+    re.compile(_BLOCK_HEAD + r"((?:[ \t]*\n|[ \t]+[^\n]*(?:\n|$))+)"),
+)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
 _DEEPEST_FIELD = 8  # texts inside texts: JSON in an .env file, a connection string in it, a URL in that
+# Between the pieces of a text in any format, and inside such a piece.
+_PIECES_RE = re.compile(r"""[\s"'`=;,&(){}\[\]<>\\]+""")
+_SMALL_PIECES_RE = re.compile(r"[@:/?#|]+")
+_RUNS_RE = re.compile(r"[^\W_]+")
+_MIN_PIECE_CHARS = 8
+# Words of prose and source code: Argon2id, 1Password, MinimumWorkingSetSize, AUTOINCREMENT.
+_LONG_NAME_RE = re.compile(r"\d?[^\W\d_]{4,24}\d{0,4}[a-z]{0,2}")
 _BETWEEN_WORDS_RE = re.compile(r"[\s,;]+")
+_AROUND_PIECES = "*+%~^$!?.,:#@|/-_"
 _AROUND_WORDS = "@#<>()\"'!?*.:"
 _SEPARATORS_RE = re.compile("[-_./:'\u2019&()\\\\]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
@@ -160,13 +182,15 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
     """The parts of a composed secret that are secrets of their own.
 
     Composed are JSON at any depth, connection URLs and ``name=value`` or
-    ``name: value`` lines. A part is a secret when it does not look ordinary,
+    ``name: value`` lines. A random-looking piece is found in any other format
+    too; only a password that could be a word needs its name to be recognized.
+    A part is a secret when it does not look ordinary,
     and under the name of a password, secret or token also when it does. Such
     a value of a secret that nobody declared must still not be a mere word,
     just like a whole value.
     """
 
-    parts: list[str] = []
+    parts: list[str] = list(_random_pieces(value))
     item = _json_of(value)[0]
     waiting = [(item, "", False, 0)] if isinstance(item, (dict, list, str)) else _fields(value, 1)
     seen = set()
@@ -184,7 +208,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 continue
             seen.add((text, name, in_password))
             if in_password or _SECRET_NAME_RE.search(name):
-                plain = _DATE_RE.fullmatch(text) or (_URL_RE.fullmatch(text) and _is_ordinary(text))
+                plain = _is_ordinary(text) and any(kind.fullmatch(text) for kind in (_DATE_RE, _URL_RE, _ADDRESS_RE))
                 secret = not plain or _BARE_NAME_RE.search(name) is not None
                 least = _MIN_FORM_CHARS if declared else _least_length(text)
             else:
@@ -207,19 +231,24 @@ def _fields(text: str, depth: int) -> list[_Field]:
 
     text = text.replace("\r\n", "\n")
     fields = _logins(text, depth)
-    for block in _BLOCK_RE.finditer(text):
-        fields.append(_field(block.group(1), textwrap.dedent(block.group(2)), depth))
-    for match in _PAIR_RE.finditer(text):
-        name = match.group(1)
-        inside = next((group for group in match.group(3, 4, 5) if group is not None), None)
-        if inside is not None:
-            fields.append(_field(name, inside, depth))
-            if text[match.end():match.end() + 1] in _AFTER_QUOTES:
-                continue  # the quotes say where it ends
+    for pattern in _BLOCK_RES:
+        fields += [_field(block.group(1), textwrap.dedent(block.group(2)), depth) for block in pattern.finditer(text)]
+    match = _PAIR_RE.search(text)
+    while match is not None:
+        name, start = match.group(1), match.end()
+        enclosed = [found for found in (pattern.match(text, start) for pattern in _ENCLOSED) if found is not None]
+        for found in enclosed:
+            inside, closing = found.group(1), text[found.end() - 1]
+            forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing)}
+            fields += [_field(name, form, depth) for form in forms]
+        # Not behind an enclosed value but inside it: it may hold pairs, or end later than it seems to.
+        match = _PAIR_RE.search(text, _end_of_word(text, start))
+        if any(text[found.end():found.end() + 1] in _AFTER_QUOTES for found in enclosed):
+            continue  # the quotes say where it ends
         # Nothing says where the value ends, so every reading of it counts: a password may hold any separator.
-        readings = {match.group(6) or ""}
+        readings = {text[start:_end_of_word(text, start)]}
         for pattern in _READINGS:
-            longer = pattern.match(text, match.start("value"))
+            longer = pattern.match(text, start)
             if longer is None:
                 continue
             line = longer.group().strip()
@@ -233,6 +262,47 @@ def _fields(text: str, depth: int) -> list[_Field]:
             plain = reading[1:-1] if quoted else reading
             fields += [_field(name, form, depth) for form in {plain, plain.rstrip("\"')]}>/")}]
     return fields
+
+
+def _end_of_word(text: str, start: int) -> int:
+    match = _BARE_RE.match(text, start)
+    return start if match is None else match.end()
+
+
+def _unescaped(text: str) -> str:
+    """The text that a quoted text with escapes stands for."""
+
+    if "\\" not in text:
+        return text
+    try:
+        return str(json.loads(f'"{text}"', strict=False))
+    except ValueError:
+        return re.sub(r"\\(.)", r"\1", _LINE_ESCAPE_RE.sub("\n", text), flags=re.DOTALL)
+
+
+def _random_pieces(text: str) -> Iterator[str]:
+    """The random-looking pieces of a text, whatever its format: keys, tokens, the lines of a private key."""
+
+    for _ in range(_ESCAPE_LAYERS):
+        shown = _undone_once(_LINE_ESCAPE_RE.sub("\n", text))[0]
+        if shown == text:
+            break
+        text = shown
+    for piece in dict.fromkeys(_PIECES_RE.split(text)):
+        if _is_random_piece(piece):
+            yield piece
+            yield from filter(_is_random_piece, _SMALL_PIECES_RE.split(piece))
+
+
+def _is_random_piece(piece: str) -> bool:
+    piece = piece.strip(_AROUND_PIECES)
+    if len(piece) < _MIN_PIECE_CHARS or _is_ordinary(piece) or not any(map(str.isalpha, piece)):
+        return False
+    # Words joined by other signs, as in source code, are no key; a crowd of single characters is.
+    runs = _RUNS_RE.findall(piece)
+    return sum(map(len, runs)) < 3 * len(runs) or not all(
+        _is_name(run) or (_LONG_NAME_RE.fullmatch(run) and not _looks_random(run, 3)) for run in runs
+    )
 
 
 def _field(name: str, item: str, depth: int) -> _Field:
@@ -279,7 +349,11 @@ def _is_ordinary(text: str) -> bool:
     words = [word.strip(_AROUND_WORDS) for word in _BETWEEN_WORDS_RE.split(text)]
     if words != [text]:  # Studio <no-reply@studio.example>, Hello, world!
         return all(_is_ordinary(word) for word in words if word)
-    return all(_PIECE_RE.fullmatch(piece) and not _looks_random(piece, 3.5) for piece in _SEPARATORS_RE.split(text) if piece)
+    return all(_is_name(piece) for piece in _SEPARATORS_RE.split(text) if piece)
+
+
+def _is_name(piece: str) -> bool:
+    return _PIECE_RE.fullmatch(piece) is not None and not _looks_random(piece, 3.5)
 
 
 def _looks_random(word: str, shortest_run: float) -> bool:
@@ -428,23 +502,27 @@ def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
 
 
 def _replace(text: str, forms: Sequence[str], plain: Sequence[str]) -> str:
-    for form in forms:
-        text = text.replace(form, MASK)
-    if _ANY_ESCAPE_RE.search(text) is None and not any(secret in text.translate(_SAME_CHARS) for secret in plain):
-        return text
-    view, spans = plain_view(text)
-    for secret in plain:
-        found = view.find(secret)
-        if found < 0:
-            continue
-        parts, cursor = [], 0
-        while found >= 0:
-            end = found + len(secret)
-            parts += [text[cursor:spans[found][0]], MASK]
-            cursor, found = spans[end - 1][1], view.find(secret, end)
-        text = "".join([*parts, text[cursor:]])
+    """Cut out everything found in the text as it was given, so that one find can never hide another."""
+
+    cuts = [(at, at + len(form)) for form in forms for at in _finds(text, form)]
+    if _ANY_ESCAPE_RE.search(text) is not None or any(secret in text.translate(_SAME_CHARS) for secret in plain):
         view, spans = plain_view(text)
-    return text
+        cuts += [(spans[at][0], spans[at + len(secret) - 1][1]) for secret in plain for at in _finds(view, secret)]
+    if not cuts:
+        return text
+    parts, cursor, covered = [], 0, 0
+    for start, end in sorted(cuts):
+        if start >= covered:
+            parts += [text[cursor:start], MASK]
+        covered = cursor = max(covered, end)
+    return "".join([*parts, text[cursor:]])
+
+
+def _finds(text: str, wanted: str) -> Iterator[int]:
+    at = text.find(wanted)
+    while at >= 0:
+        yield at
+        at = text.find(wanted, at + len(wanted))
 
 
 def _mask_node(node: Any, forms: Sequence[str], plain: Sequence[str], parsed: Sequence[Any]) -> Any:
