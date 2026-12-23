@@ -14,6 +14,8 @@ from typing import Any
 from .ingestion import build_root_id, is_default_ignored_dir
 from .secrets.paths import is_inside_secrets_storage
 from .store import NOTE_TIER_EPISODIC, PROJECT_SCOPE, MemoryStore, utc_now
+from .world.lint import lint_world
+from .world.store import WorldStore
 
 _MAX_ISSUES_LIMIT = 1000
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
@@ -105,6 +107,20 @@ def _scan_near_duplicate_notes(store: MemoryStore) -> list[dict[str, object]]:
         return []
 
 
+def _scan_world_model(store: MemoryStore) -> list[dict[str, object]]:
+    """World-model issues; none without a world model. Best effort like the other scans."""
+    world = WorldStore(store)
+    if not world.exists():
+        return []
+    try:
+        from .retrieval_index import encode_texts
+
+        return lint_world(world, encode_texts)
+    except Exception as exc:
+        print(f"[tqmemory] world-model lint skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return []
+
+
 def _scan_stale_episodic_notes(store: MemoryStore) -> list[dict[str, object]]:
     """Episodic (handoff/session) notes older than TQMEMORY_EPISODIC_STALE_DAYS.
 
@@ -153,6 +169,7 @@ def lint_knowledge_base(
     paths: Sequence[str] | None = None,
     *,
     max_issues: int = 200,
+    include_world: bool = False,
     cwd: Path | str | None = None,
 ) -> dict[str, object]:
     """Scan Markdown roots and report structural knowledge-base issues."""
@@ -302,12 +319,16 @@ def lint_knowledge_base(
             },
         )
     near_duplicate_count = len(near_duplicates)
+    world_issues = _scan_world_model(store) if include_world else []
+    for issue in world_issues:
+        _append_issue(issues, normalized_limit, issue)
     total_issue_count = (
         broken_link_count
         + orphan_candidate_count
         + duplicate_title_count
         + stale_episodic_count
         + near_duplicate_count
+        + len(world_issues)
     )
     return {
         "status": "ok",
@@ -325,6 +346,7 @@ def lint_knowledge_base(
             "duplicate_title_count": duplicate_title_count,
             "stale_episodic_note_count": stale_episodic_count,
             "near_duplicate_note_count": near_duplicate_count,
+            **({"world_issue_count": len(world_issues)} if include_world else {}),
         },
         "issues": issues,
     }

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
+### Added
+- World model, on by default (`TQMEMORY_WORLD_MODEL=0` turns it off for a client, `TQMEMORY_LEARNING=off` keeps the tools but stops automatic episodes and reminders): the agent turns reviewed work into confirmed rules, map nodes and tested procedures, and gets them back in a short brief at the start of a task. Eight new MCP tools, `source_filter="world"` in search, world checks in `lint_knowledge_base`. Dated rules keep their earlier text for earlier work. See `docs/world-model.md`.
+- Projects with existing notes profit at once: the brief of a task includes up to five earlier notes about it (45-70 ms on a base of ten thousand notes), and the agent distills a few of them into rules as it works.
+- `turbo-memory-mcp procedure test | run | approve | list` runs procedures in their own process with limits on time, output and environment; vault secrets are passed by name and masked. External effects need the owner's approval of every version.
+- The brief divides the work: rules that a tested procedure applies are only named, the others are given in full for the agent to watch. While learning, the server names confirmed rules that a procedure still leaves out.
+- `turbo-memory-mcp world list | show | rollback | retire | status` lets the owner review and undo what was learned.
+- The world model refuses text that holds a well-known credential or a value from the project's vault, also when it is encoded. While the vault is locked only the first check works.
+- Optional prompt and stop hooks for Claude Code; see `CLIENT_INTEGRATIONS.md`. tqmemory never edits client settings.
+- `jsonschema` and `pyyaml` are now direct dependencies; they were already installed through the MCP SDK and `fastembed`.
+
+### Changed
+- Clients see eight more tools (37 instead of 29) and longer server instructions. With `TQMEMORY_WORLD_MODEL=0` the tool list is the same as before.
+- Restart every MCP client after the upgrade: they share one background process, and an older one does not know the new tools.
+- `server.py` is split into `mcp_app`, `dispatcher`, `index_sync` and `tools/`; its public names are still importable from `turbo_memory_mcp.server`.
+
+### Fixed
+- Windows: saving a note or a secret no longer fails with "Access is denied" when another process reads the same file at that moment; tqmemory tries again for up to three seconds.
+- Windows: vault metadata that cannot be read for a moment is no longer taken for missing. Writing it back without its salt could have locked a passphrase vault for good.
+
 ## [0.36.1] - 2026-11-09
 
 ### Fixed

@@ -59,6 +59,42 @@
   }
   ```
 
+- По желанию, для [модели мира](docs/world-model.ru.md): ещё два хука. Первый
+  открывает задачу с каждым запросом и вкладывает бриф в контекст без
+  дополнительного обращения к модели; второй один раз, перед остановкой агента,
+  просит консолидировать то, что ещё ждёт (проверено на 2.1.357):
+
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "tqmemory",
+              "tool": "start_task",
+              "input": { "goal": "${prompt}", "format": "hook" }
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "tqmemory",
+              "tool": "consolidation_queue",
+              "input": { "format": "hook" }
+            }
+          ]
+        }
+      ]
+    }
+  }
+  ```
+
 ### Codex
 
 - Поддерживает MCP-конфигурацию и `codex mcp add ...`.

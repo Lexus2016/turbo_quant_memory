@@ -59,6 +59,42 @@ Shared runtime contract:
   }
   ```
 
+- Optional, for the [world model](docs/world-model.md): two more hooks. The first
+  opens a task with every prompt and puts the brief into the context, with no
+  extra model call; the second asks once, before the agent stops, to
+  consolidate what is still waiting (verified on 2.1.357):
+
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "tqmemory",
+              "tool": "start_task",
+              "input": { "goal": "${prompt}", "format": "hook" }
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "tqmemory",
+              "tool": "consolidation_queue",
+              "input": { "format": "hook" }
+            }
+          ]
+        }
+      ]
+    }
+  }
+  ```
+
 ### Codex
 
 - Supports MCP configuration and `codex mcp add ...`.

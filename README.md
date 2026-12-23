@@ -20,7 +20,7 @@
   <a href="https://registry.modelcontextprotocol.io/v0/servers?search=turbo-quant-memory"><img alt="MCP Registry" src="https://img.shields.io/badge/MCP%20Registry-listed-6f42c1.svg"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg">
   <a href="https://github.com/Lexus2016/turbo_quant_memory/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Lexus2016/turbo_quant_memory/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="MCP tools" src="https://img.shields.io/badge/MCP-29%20tools-green.svg">
+  <img alt="MCP tools" src="https://img.shields.io/badge/MCP-37%20tools-green.svg">
   <img alt="Local-first" src="https://img.shields.io/badge/data-100%25%20local-success.svg">
   <a href="https://glama.ai/mcp/servers/Lexus2016/turbo_quant_memory"><img alt="Lexus2016/turbo_quant_memory MCP server" src="https://glama.ai/mcp/servers/Lexus2016/turbo_quant_memory/badges/score.svg"></a>
 </p>
@@ -47,6 +47,19 @@ A long session accumulates hard-won detail about why the code is the way it is. 
 `CLAUDE.md` does not scale past a few dozen lines, and it cannot answer *"what did we decide about X, and why?"*.
 
 **Turbo Quant Memory** is an MCP server that gives the agent a persistent, searchable store it writes to while it works — decisions, lessons, patterns, session handoffs — plus a compact index of your Markdown. Retrieval returns ~220-character result cards rather than whole documents; the agent loads full content only when a card is not enough.
+
+## It learns from corrections
+
+An agent did 30 tasks for a simulated video studio. An automatic reviewer rejected mistakes and said why. Nobody asked the agent to remember anything. Then it got 30 new tasks in a fresh session:
+
+| | Notes only (0.36.1) | World model (mean of 3 runs) | Range |
+| :--- | ---: | ---: | ---: |
+| New tasks accepted by the reviewer | 27.5% | **96.7%** | 93.3–100% |
+| Accepted in all 4 attempts | 26.7% | **96.7%** | 93.3–100% |
+| Right answers to 30 questions about the process | 16.7% | **100%** | 100% |
+| Tokens per new task | 69,600 | **45,700 (−34%)** | 40,400–49,000 |
+
+**Read this before you quote the numbers.** In the notes-only run the agent saved no notes at all, because nobody told it to. So this measures learning that happens by itself, not notes against rules. It is one kind of work and one model (Claude Opus 5.6), and notes-only was measured once. [Method, costs and limits](https://github.com/Lexus2016/turbo_quant_memory/blob/main/docs/world-model.md#measured-effect).
 
 ## Why this one
 
@@ -158,6 +171,18 @@ Memory calls follow the selected folder; `workspace_status`, `file_history`, and
 
 When restoring a storage snapshot on another machine, project notes, global notes, labels, and encrypted secrets move with the storage root. Local folder bindings contain the old machine's absolute paths; use `select_project` by ID and rebind folders on the new machine when needed. The secrets vault also requires its original passphrase or keyring key.
 
+## World model: learn from finished work
+
+The agent keeps what the project's work has proved: confirmed rules with their reasons, a map of tools and screens, and small tested programs. It builds this during ordinary work, without being asked to remember. A correction made on one task is in the brief of the next.
+
+* **Evidence first.** Only a person's or an automatic check's verdict confirms a rule. The agent's own opinion stays a hypothesis.
+* **Changes in time.** A rule that changes on a date keeps its earlier text for work dated before it.
+* **Procedures.** Repeated steps become a program that runs only after its tests pass, and again only while its code is unchanged. It runs with your rights: "tested" does not mean "safe".
+* **Your old notes count.** The first task after an upgrade already gets the earlier notes about it, and they turn into rules as you work.
+* **Your control.** `turbo-memory-mcp world list | show | rollback | retire`.
+
+On by default; `TQMEMORY_WORLD_MODEL=0` in the server's environment turns it off. Details and limits: [docs/world-model.md](docs/world-model.md).
+
 ## Automatic index maintenance
 
 The primary storage-owning MCP process checks retrieval indexes immediately after startup and every six hours while it runs. It optimizes tables that have unindexed full-text rows or versions older than seven days. Work runs in the background under each project's in-process write lock; requests for that project may briefly receive a busy response while optimization holds the lock. Independent standalone or CLI writers are not covered by this lock; an optimization conflict is logged and retried on a later pass. Proxy clients and uncoordinated standalone fallback processes do not run maintenance. The source Markdown and canonical JSON notes are not changed. `turbo-memory-mcp index-status` reports table size, version age, and full-text coverage without modifying data.
@@ -166,7 +191,7 @@ LanceDB keeps recent versions for seven days, so optimization can temporarily in
 
 The first full sync of a legacy table re-embeds its rows once. Later full syncs skip unchanged rows while the embedding model, backend, and backend version remain the same. Changing any of these rebuilds the vectors on the next full sync; scheduled maintenance alone does not re-embed them.
 
-## The 29 MCP tools
+## The 37 MCP tools
 
 | Group | Tools |
 | :--- | :--- |
@@ -177,6 +202,7 @@ The first full sync of a legacy table re-embeds its rows once. Later full syncs 
 | Hygiene | `lint_knowledge_base` · `health` · `self_test` · `server_info` |
 | Vault | `set_secret` · `get_secret` · `list_secrets` · `delete_secret` |
 | Workspace | `announce_work` · `finish_work` · `workspace_status` · `file_history` · `restore_file` |
+| World model | `start_task` · `record_observation` · `finish_task` · `consolidation_queue` · `update_world_model` · `save_procedure` · `get_world_element` · `world_model_status` |
 
 ## Documentation
 
@@ -187,6 +213,7 @@ The first full sync of a legacy table re-embeds its rows once. Later full syncs 
 | [TECHNICAL_SPEC.md](TECHNICAL_SPEC.md) | Architecture and storage format |
 | [docs/features.md](docs/features.md) | Retrieval, graph, tiers, embedder, FTS language |
 | [docs/secrets-vault.md](docs/secrets-vault.md) | Vault setup, threat model, FAQ |
+| [docs/world-model.md](docs/world-model.md) | World model: rules, procedures, learning loop, limits |
 | [docs/hermes.md](docs/hermes.md) | Hermes gateway setup and troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 

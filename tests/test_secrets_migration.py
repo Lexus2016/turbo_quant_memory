@@ -12,6 +12,7 @@ from keyring.backends import fail as _fail_backend
 
 from turbo_memory_mcp.identity import ProjectIdentity
 from turbo_memory_mcp.migrations import (
+    REGISTRY,
     Subsystem,
     apply_pending,
     clear_registry,
@@ -80,12 +81,13 @@ def env_passphrase(monkeypatch):
 
 @pytest.fixture
 def isolated_registry(monkeypatch, tmp_path):
+    saved = list(REGISTRY)
     clear_registry()
     monkeypatch.setenv(
         "TQMEMORY_MIGRATION_LOG_PATH", str(tmp_path / "migration.log")
     )
     yield
-    clear_registry()
+    REGISTRY[:] = saved
 
 
 def _make_projects(storage_root: Path, ids: list[str]) -> None:

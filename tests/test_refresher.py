@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from turbo_memory_mcp import server
+from turbo_memory_mcp import index_sync, retrieval_index, server
 from turbo_memory_mcp.locks import ScopeLocks, project_lock_key
 from turbo_memory_mcp.refresher import IndexRefresher, RefreshProgress
 
@@ -75,7 +75,7 @@ def test_search_skips_inline_refresh_while_background_job_runs(tmp_path: Path) -
     with (
         patch.object(server.DEFAULT_REFRESHER, "is_active", return_value=True),
         patch.object(server.DEFAULT_REFRESHER, "status", return_value=status),
-        patch.object(server, "index_paths_with_sync_plan", side_effect=AssertionError("inline refresh")),
+        patch.object(index_sync, "index_paths_with_sync_plan", side_effect=AssertionError("inline refresh")),
     ):
         payload = server.semantic_search_impl("body", cwd=project_root, environ=env)
 
@@ -113,7 +113,7 @@ def test_background_refresh_picks_up_files_edited_mid_job(tmp_path: Path) -> Non
 
     def _run(cwd: Any, environ: Any, max_files: int, max_items: int) -> RefreshProgress:
         nonlocal batches
-        progress = server._run_refresh_batch(cwd, environ, max_files, max_items)
+        progress = index_sync._run_refresh_batch(cwd, environ, max_files, max_items)
         batches += 1
         if batches == 1:
             paths[1].write_text("# doc-01\n\nRewritten while the job was running.", encoding="utf-8")
@@ -216,7 +216,7 @@ def test_status_reports_the_scheduling_progress() -> None:
 
 def _mirror_content(project_root: Path, env: dict[str, str], source_path: str) -> list[str]:
     _, store = server.build_runtime_context(cwd=project_root, environ=env)
-    table = server.RetrievalIndex(store)._open_scope_table("project")
+    table = retrieval_index.RetrievalIndex(store)._open_scope_table("project")
     if table is None:
         return []
     return [
@@ -235,7 +235,7 @@ def test_inline_refresh_embeds_at_most_the_row_budget_of_one_huge_file(tmp_path:
     huge = project_root / "docs" / "huge.md"
     huge.write_text("".join(f"## Section {index}\n\nBody {index}.\n\n" for index in range(200)), encoding="utf-8")
     embedded: list[int] = []
-    real_write = server.RetrievalIndex._write_chunk
+    real_write = retrieval_index.RetrievalIndex._write_chunk
 
     def spy(self: Any, scope: str, rows: list[dict[str, Any]], **kwargs: Any) -> Any:
         # Only what the search itself embeds: the background worker it starts
@@ -244,7 +244,7 @@ def test_inline_refresh_embeds_at_most_the_row_budget_of_one_huge_file(tmp_path:
             embedded.append(len(rows))
         return real_write(self, scope, rows, **kwargs)
 
-    with patch.object(server.RetrievalIndex, "_write_chunk", autospec=True, side_effect=spy):
+    with patch.object(retrieval_index.RetrievalIndex, "_write_chunk", autospec=True, side_effect=spy):
         payload = server.semantic_search_impl("section", cwd=project_root, environ=env)
 
     assert sum(embedded) <= 40
@@ -264,12 +264,12 @@ def test_interrupted_index_run_is_mirrored_by_a_later_refresh(tmp_path: Path) ->
 
     # The process dies after ingestion wrote the manifests, before the mirror.
     with (
-        patch.object(server, "_apply_project_index_sync_plan", side_effect=RuntimeError("killed")),
+        patch.object(index_sync, "_apply_project_index_sync_plan", side_effect=RuntimeError("killed")),
         pytest.raises(RuntimeError),
     ):
-        server.refresh_project_batch(store, max_files=None, max_items=None)
+        index_sync.refresh_project_batch(store, max_files=None, max_items=None)
 
-    server.refresh_project_batch(store, max_files=None, max_items=None)
+    index_sync.refresh_project_batch(store, max_files=None, max_items=None)
 
     mirrored = _mirror_content(project_root, env, "doc-00.md")
     assert mirrored and all("Edited body that must reach the mirror" in text for text in mirrored)

@@ -19,7 +19,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .store import ACTIVE_NOTE_STATUS, GLOBAL_SCOPE, MARKDOWN_SOURCE_KIND, NOTE_SOURCE_KIND, PROJECT_SCOPE, MemoryStore
+from .store import (
+    ACTIVE_NOTE_STATUS,
+    GLOBAL_SCOPE,
+    MARKDOWN_SOURCE_KIND,
+    NOTE_SOURCE_KIND,
+    PROJECT_SCOPE,
+    WORLD_SOURCE_KIND,
+    MemoryStore,
+)
+from .world.mirror import mirror_world_element
 
 if TYPE_CHECKING:  # pragma: no cover - type-only imports
     import pyarrow as pa
@@ -312,7 +321,7 @@ class RetrievalIndex:
         return self.store.global_retrieval_dir()
 
     def sync_project(self, project_id: str | None = None) -> int:
-        """Mirror every block and project note, streamed in chunks.
+        """Mirror every block, project note and world element, streamed in chunks.
 
         Returns how many rows were mirrored; memory stays bounded by one
         chunk however large the project is.
@@ -323,6 +332,8 @@ class RetrievalIndex:
             for block in self.store.iter_markdown_blocks(resolved_project_id):
                 yield mirror_markdown_block(self.store, block, project_id=resolved_project_id)
             yield from self._build_note_rows(PROJECT_SCOPE)
+            for element in self.store.list_world_elements(resolved_project_id):
+                yield mirror_world_element(self.store, element, project_id=resolved_project_id)
 
         return self._sync_scope(PROJECT_SCOPE, _rows, project_id=resolved_project_id)
 
@@ -346,6 +357,16 @@ class RetrievalIndex:
             if note["note_status"] != ACTIVE_NOTE_STATUS:
                 continue
             rows.append(mirror_note_record(self.store, note))
+        return self.upsert_rows(PROJECT_SCOPE, rows, project_id=resolved_project_id)
+
+    def sync_project_world(self, element_ids: Sequence[str], *, project_id: str | None = None) -> int:
+        """Mirror the named world elements that are still active."""
+        resolved_project_id = project_id or self.store.project.project_id
+        wanted = set(_dedupe_ids(element_ids))
+        rows = [
+            mirror_world_element(self.store, element, project_id=resolved_project_id)
+            for element in self.store.list_world_elements(resolved_project_id) if element["id"] in wanted
+        ]
         return self.upsert_rows(PROJECT_SCOPE, rows, project_id=resolved_project_id)
 
     def sync_global_notes(self, note_ids: Sequence[str]) -> int:
@@ -576,7 +597,7 @@ class RetrievalIndex:
         if _table_has_column(table, "source_kind"):
             arrows = [
                 table.search().where(f"source_kind = {_quote_sql_string(kind)}").limit(per_kind).to_arrow()
-                for kind in (MARKDOWN_SOURCE_KIND, NOTE_SOURCE_KIND)
+                for kind in (MARKDOWN_SOURCE_KIND, NOTE_SOURCE_KIND, WORLD_SOURCE_KIND)
             ]
         else:  # a legacy table without the column has no kinds to tell apart
             arrows = [table.search().limit(per_kind).to_arrow()]

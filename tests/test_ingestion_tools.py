@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 import pytest
 
+from turbo_memory_mcp.index_sync import _refresh_project_markdown_if_stale
 from turbo_memory_mcp.ingestion import assess_project_index_freshness, index_paths_with_sync_plan
-from turbo_memory_mcp.server import _refresh_project_markdown_if_stale, build_runtime_context, index_paths_impl
+from turbo_memory_mcp.server import build_runtime_context, index_paths_impl
 from turbo_memory_mcp.store import MemoryStore
 
 
@@ -361,7 +362,7 @@ def test_vanished_root_alone_does_not_trigger_search_time_reindex(tmp_path: Path
 
     report = assess_project_index_freshness(store, cwd=project_root)
     with patch(
-        "turbo_memory_mcp.server.index_paths_with_sync_plan",
+        "turbo_memory_mcp.index_sync.index_paths_with_sync_plan",
         side_effect=AssertionError("search-time reindex triggered by a vanished root"),
     ) as reindex:
         _refresh_project_markdown_if_stale(store)

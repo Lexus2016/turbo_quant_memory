@@ -642,7 +642,7 @@ def test_local_dispatcher_contention_error_names_the_holding_tool(
     is undiagnosable in the field.
     """
 
-    from turbo_memory_mcp import server
+    from turbo_memory_mcp import dispatcher, server
 
     entered = threading.Event()
     release = threading.Event()
@@ -676,20 +676,20 @@ def test_local_dispatcher_contention_error_names_the_holding_tool(
 
     # Holder slot is handed back, so a later contention does not blame a
     # finished call.
-    assert server._DISPATCH_HOLDER["tool"] is None
+    assert dispatcher._DISPATCH_HOLDER["tool"] is None
 
 
 def test_dispatch_lock_timeout_reads_env_override() -> None:
     """The bound is tunable in the field without a release."""
 
-    from turbo_memory_mcp import server
+    from turbo_memory_mcp import dispatch_common, server
 
-    assert server._resolve_dispatch_lock_timeout({}) == server.DISPATCH_LOCK_TIMEOUT_SECONDS
-    assert server._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: "90"}) == 90.0
-    assert server._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: " 0 "}) == 0.0
+    assert dispatch_common._resolve_dispatch_lock_timeout({}) == server.DISPATCH_LOCK_TIMEOUT_SECONDS
+    assert dispatch_common._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: "90"}) == 90.0
+    assert dispatch_common._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: " 0 "}) == 0.0
     # Garbage must not disable dispatch — fall back to the default.
     assert (
-        server._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: "soon"})
+        dispatch_common._resolve_dispatch_lock_timeout({server.ENV_DISPATCH_LOCK_TIMEOUT: "soon"})
         == server.DISPATCH_LOCK_TIMEOUT_SECONDS
     )
 

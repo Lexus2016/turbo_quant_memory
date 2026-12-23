@@ -36,6 +36,11 @@ CURRENT_TOOL_NAMES = (
     "list_projects", "select_project", "set_project_labels", "bind_project", "unbind_project",
     *PHASE_11_TOOL_NAMES[3:],
 )
+# Offered to clients with the world model on, after the tools above.
+WORLD_TOOL_NAMES = (
+    "start_task", "record_observation", "finish_task", "consolidation_queue", "update_world_model", "save_procedure",
+    "get_world_element", "world_model_status",
+)
 
 
 
@@ -276,6 +281,9 @@ def build_semantic_item_payload(item: Mapping[str, Any]) -> dict[str, Any]:
         payload["note_kind"] = item["note_kind"]
     if item.get("note_status"):
         payload["note_status"] = item["note_status"]
+    if item.get("element_kind"):
+        for name in ("element_kind", "element_status", "version", "last_confirmed_at"):
+            payload[name] = item[name]
     if item.get("tier"):
         payload["tier"] = item["tier"]
     if item.get("provenance"):
@@ -284,6 +292,10 @@ def build_semantic_item_payload(item: Mapping[str, Any]) -> dict[str, Any]:
         payload["promoted_from"] = dict(item["promoted_from"])
     if "relations" in item:
         payload["relations"] = list(item["relations"])
+    if item.get("element_kind"):
+        # The key points of a world element are its whole text, and get_world_element knows the rest.
+        for name in ("project_id", "project_name", "source_path", "heading_path", "compressed_summary", "relations"):
+            payload.pop(name, None)
     return payload
 
 
@@ -503,12 +515,14 @@ def build_self_test_payload(
     *,
     storage_root: str,
     current_project: Mapping[str, Any],
+    world_model: bool = False,
 ) -> dict[str, Any]:
+    tool_names = [*CURRENT_TOOL_NAMES, *(WORLD_TOOL_NAMES if world_model else ())]
     payload = build_contract_snapshot(storage_root=storage_root, current_project=current_project)
     return {
         "status": "ok",
-        "tool_count": len(CURRENT_TOOL_NAMES),
-        "tool_names": list(CURRENT_TOOL_NAMES),
+        "tool_count": len(tool_names),
+        "tool_names": tool_names,
         "server_id": payload["server_id"],
         "package_name": payload["package_name"],
         "version": payload["version"],
@@ -604,6 +618,7 @@ __all__ = [
     "RUNTIME_COMMAND",
     "SERVER_ID",
     "TRANSPORT",
+    "WORLD_TOOL_NAMES",
     "build_contract_snapshot",
     "build_delete_secret_payload",
     "build_get_secret_missing_payload",

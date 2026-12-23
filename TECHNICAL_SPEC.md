@@ -105,6 +105,10 @@ The server should reduce repeated token usage by:
 | `health()` | basic health check |
 | `server_info()` | runtime, project, storage, and install contract |
 | `list_scopes()` | available scopes and write/read defaults |
+| `list_projects()` | saved projects with labels and bound folders |
+| `select_project(project_id)` | use an existing project in this connection; omit the ID to reset |
+| `set_project_labels(...)` | set display-only labels |
+| `bind_project(...)` / `unbind_project(...)` | tie a folder to an existing project, or untie it |
 | `self_test()` | quick contract validation, plus a read-only probe of a sample of index rows (`read_probe`; status `degraded` when search could not read them) |
 | `remember_note(...)` | store a typed note |
 | `promote_note(note_id)` | copy a project note into reusable global memory |
@@ -126,6 +130,14 @@ The server should reduce repeated token usage by:
 | `workspace_status()` | live sessions, recent file changes and journal state for this working tree |
 | `file_history(path, limit)` | list recorded versions of a file |
 | `restore_file(path, version)` | restore a recorded version; the current content is saved first, so the restore is undoable |
+| `start_task(goal, task_type, budget_tokens)` | world model: open an episode and return its brief |
+| `record_observation(...)` | world model: expected against actual, for the element that predicted it |
+| `finish_task(outcome, outcome_source, ...)` | world model: close an episode with a verdict |
+| `consolidation_queue(limit)` | world model: finished tasks not learned from yet |
+| `update_world_model(ops, episode_ids)` | world model: apply a batch of changes, all or none |
+| `save_procedure(manifest, code, tests, edits, add_tests)` | world model: store a draft procedure |
+| `get_world_element(id, version, full)` | world model: one element with evidence and history |
+| `world_model_status(task_type)` | world model: metrics, stale and contradicted elements |
 
 ## Data Model
 
@@ -158,6 +170,25 @@ The server should reduce repeated token usage by:
 | `project_id` | owning project |
 | `created_at` | creation timestamp |
 | `source_refs` | provenance references |
+
+### World model (project-scoped)
+
+The canonical store is JSON under `<storage_root>/projects/<project_id>/world/`; LanceDB rows are derived from it. Kinds, fields, statuses, transitions, limits and error codes are defined once, in `world/schema.py`. User-level description: [docs/world-model.md](docs/world-model.md).
+
+| File | Meaning |
+|---|---|
+| `manifest.json` | `format_version` of the `world` migration subsystem (1) |
+| `index.json` | state of every element: kind, key, version, status, evidence, counters, history. The only commit point: a batch writes its version files first and then replaces this file once |
+| `elements/<id>/v<N>.json` | content of one version, never edited in place |
+| `code/<id>/v<N>.py`, `v<N>.tests.json` | code and tests of a procedure version |
+| `episodes/<id>.json` | one task: goal, used elements, observations, outcome, `outcome_source`, feedback, usage. Evidence, not knowledge; kept 90 days, longer while cited |
+| `note_offers.json` | how often each earlier note was offered for distillation |
+| `runs/<id>.json` | masked output of the latest run of a procedure |
+| `sessions/<id>.json`, `queue.json` | pacing of reminders; the list of open and unprocessed episodes. Derived from the episodes |
+
+Writers in different processes (daemon, standalone server, CLI) serialize on `world/.lock`; `ScopeLocks` covers one process only. An older tqmemory ignores the directory and drops the derived rows from the index without re-embedding anything else, because neither the index schema nor `RETRIEVAL_FORMAT_VERSION` changed.
+
+The `learning` block is attached by the dispatcher after a handler returns, for clients that announce the world model. It fails open: a broken block never costs the caller the result.
 
 ### Secrets vault (project-scoped, encrypted)
 
@@ -250,29 +281,21 @@ Enforcement points:
 - building enterprise multi-tenant governance in the current scope
 - solving all repository reasoning through compression alone
 
-## Planned Decomposition of `server.py` (deferred, consensus 2026-08-23)
+## Server Module Layout
 
-`server.py` (≈2.4k lines, 24 tool impls + dispatcher) stays a single module
-until a dedicated session performs the split below. Deferred deliberately:
-mechanical churn across ~50 test files right after the static-checks and
-calibration changes carries regression risk with no user-visible gain.
+| Module | Responsibility |
+|---|---|
+| `server.py` | process lifecycle: daemon role, startup migration, failover, shutdown, the `health` handler; re-exports the names in its `__all__`, so existing imports keep working |
+| `mcp_app.py` | the MCP tool catalog: signatures, descriptions, server instructions |
+| `dispatcher.py` | the handler table, scope locks per call, cwd/env resolution, proxying to the primary |
+| `dispatch_common.py` | helpers shared by the dispatcher and the tool families |
+| `index_sync.py` | budgeted refresh, repair and rebuild of the derived retrieval index |
+| `tools/notes.py`, `tools/search.py`, `tools/graph.py`, `tools/docs.py`, `tools/secrets.py`, `tools/namespace.py` | implementations and dispatch handlers of one tool family each |
+| `tools/workspace.py` | bodies of the workspace tools; they run in the client's own process and bypass the dispatcher |
+| `world/`, `tools/world.py`, `mcp_world.py`, `procedure_cli.py`, `world_cli.py` | the world model: rules of the model and storage, tool bodies, the client session and catalog, the commands that run procedures and let the owner review the model |
 
-Target layout (tool-family namespaces; `server.py` remains a compatibility
-facade re-exporting impls so existing test imports keep working):
-
-- `tools/notes.py` — remember/deprecate/promote/hydrate/recent_context
-- `tools/search.py` — semantic_search + retrieval-facing glue
-- `tools/namespace.py` — list_scopes/self_test/server_info/health glue
-- `tools/docs.py` — index_paths/lint_knowledge_base
-- `tools/secrets.py` — the four secrets-vault tools
-- `dispatcher.py` — `_dispatch`, env/cwd resolution, daemon proxy wiring
-
-Migration order: one namespace per commit → move shared helpers to
-`dispatch_common.py` as they collide → update test imports per commit →
-acceptance gate per commit: ruff clean, mypy clean, full pytest green.
-
-Do the split BEFORE adding another tool family or any change that must touch
-the dispatcher plus unrelated tool impls simultaneously.
+A test that replaces a name must patch the module that looks the name up, not
+the `server` facade: patching a re-export changes nothing.
 
 ### Open Follow-up: AF_PIPE on GitHub Actions runners (found by CI 2026-08-23)
 

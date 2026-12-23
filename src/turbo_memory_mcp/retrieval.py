@@ -18,8 +18,10 @@ from .store import (
     NOTE_SOURCE_KIND,
     NOTE_TIERS,
     PROJECT_SCOPE,
+    WORLD_SOURCE_KIND,
     MemoryStore,
 )
+from .world.mirror import card_fields, is_trusted_row
 
 HYBRID_PROJECT_BIAS = 0.15
 MARKDOWN_KIND_BONUS = 0.02
@@ -72,9 +74,14 @@ def semantic_search(
     limit: int,
     tier_filter: Sequence[str] | None = None,
     source_filter: str | None = None,
+    include_world: bool = False,
     sync_empty_project: bool = True,
 ) -> dict[str, Any]:
     """Search the mirror.
+
+    ``include_world`` adds world-model elements to an unfiltered search. It is
+    off for clients without the world model: another client of the project may
+    have built one, and they must not start receiving its cards.
 
     ``sync_empty_project=False`` is for callers that already refreshed the
     project index within a budget: an empty project mirror then means a
@@ -89,22 +96,24 @@ def semantic_search(
     if resolved_scope not in {PROJECT_SCOPE, GLOBAL_SCOPE, "hybrid"}:
         raise ValueError(f"Unsupported query scope: {scope}")
 
-    # Optional source-type narrowing: "notes" (memory notes only) or "markdown"
-    # (indexed doc blocks only). In doc-heavy corpora the reference blocks
+    # Optional source-type narrowing: "notes" (memory notes only), "markdown"
+    # (indexed doc blocks only) or "world" (world-model elements only). In doc-heavy corpora the reference blocks
     # otherwise crowd decision/lesson notes out of the top ranks on
     # question-shaped queries — measured on this very repository.
     source_kinds: tuple[str, ...] | None = None
+    if not include_world and store.list_world_elements():
+        source_kinds = (NOTE_SOURCE_KIND, MARKDOWN_SOURCE_KIND)
     if source_filter is not None:
         resolved_source = source_filter.strip().lower()
         if resolved_source == "notes":
             source_kinds = (NOTE_SOURCE_KIND,)
         elif resolved_source == "markdown":
             source_kinds = (MARKDOWN_SOURCE_KIND,)
-        elif resolved_source in {"", "all"}:
-            source_kinds = None
-        else:
+        elif resolved_source == "world":
+            source_kinds = (WORLD_SOURCE_KIND,)
+        elif resolved_source not in {"", "all"}:
             raise ValueError(
-                f"Unsupported source_filter: {source_filter!r} (use 'notes', 'markdown' or 'all')"
+                f"Unsupported source_filter: {source_filter!r} (use 'notes', 'markdown', 'world' or 'all')"
             )
 
     # Default tier_filter excludes `episodic` so session handoffs do not
@@ -239,6 +248,11 @@ def _row_to_candidate(
     provenance_bonus = PROVENANCE_HUMAN_BONUS if is_human_flagged else 0.0
     updated_epoch = _updated_epoch(str(row["updated_at"]))
     recency_bonus = _recency_bonus(updated_epoch, now_epoch=now_epoch)
+    is_trusted_element = row.get("source_kind") == WORLD_SOURCE_KIND and is_trusted_row(row)
+    if row.get("source_kind") == WORLD_SOURCE_KIND:
+        # Between equally relevant elements trust decides, not age: a confirmed
+        # rule does not fade, and a fresh hypothesis gains nothing by being new.
+        recency_bonus = RECENCY_BONUS_MAX if is_trusted_element else 0.0
     score = min(base_score + lexical_bonus, 1.0)
     effective_score = min(score + project_bias + kind_bonus + provenance_bonus + recency_bonus, 1.0)
     return {
@@ -248,7 +262,7 @@ def _row_to_candidate(
         "effective_score": effective_score,
         "scope_priority": 0 if scope == PROJECT_SCOPE else 1,
         "source_priority": 0 if row.get("source_kind") == MARKDOWN_SOURCE_KIND else 1,
-        "provenance_priority": 0 if is_human_flagged else 1,
+        "provenance_priority": 0 if is_human_flagged or is_trusted_element else 1,
         "updated_epoch": updated_epoch,
         "item_identity": str(row["item_id"]),
     }
@@ -259,7 +273,9 @@ def _ensure_scope_synced(
 ) -> None:
     if scope == PROJECT_SCOPE:
         if sync_empty_project and index.count_rows(PROJECT_SCOPE) == 0 and (
-            store.has_markdown_blocks(project_id=store.project.project_id) or store.list_notes(PROJECT_SCOPE)
+            store.has_markdown_blocks(project_id=store.project.project_id)
+            or store.list_notes(PROJECT_SCOPE)
+            or store.list_world_elements()
         ):
             index.sync_project()
         return
@@ -335,10 +351,19 @@ def _decorate_candidate(
         if note.get("tier"):
             payload["tier"] = str(note["tier"])
 
+    if candidate["source_kind"] == WORLD_SOURCE_KIND:
+        try:
+            payload.update(card_fields(store.resolve_project_item(str(candidate["item_id"]))))
+        except (OSError, ValueError, KeyError):
+            return None  # retired or unreadable since it was indexed
+        payload["key_points"] = str(candidate["content_summary_seed"]).splitlines()
+
     # Construct URI for relations lookup and fetch related entities
     uri: str
     if candidate["source_kind"] == NOTE_SOURCE_KIND:
         uri = f"note://{candidate.get('note_id', candidate['item_id'])}"
+    elif candidate["source_kind"] == WORLD_SOURCE_KIND:
+        uri = f"world://{candidate['item_id']}"
     else:
         uri = f"file://{candidate['source_path']}"
 

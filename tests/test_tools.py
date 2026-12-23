@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,13 +13,15 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from turbo_memory_mcp import __version__
-from turbo_memory_mcp.contracts import CURRENT_TOOL_NAMES, build_install_contract
+from turbo_memory_mcp.contracts import CURRENT_TOOL_NAMES, WORLD_TOOL_NAMES, build_install_contract
 from turbo_memory_mcp.identity import resolve_project_identity
 from turbo_memory_mcp.server import build_current_project_payload
 from turbo_memory_mcp.store import resolve_storage_root
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_TOOL_NAMES = list(CURRENT_TOOL_NAMES)
+EXPECTED_TOOL_NAMES = [*CURRENT_TOOL_NAMES, *WORLD_TOOL_NAMES]
+# A server with the world model on records its sessions: never in the developer's own storage.
+STORAGE = {"TQMEMORY_HOME": tempfile.mkdtemp(prefix="tqm-tools-")}
 
 
 def _result_payload(result: Any) -> dict[str, Any]:
@@ -33,9 +36,8 @@ async def _collect_server_contract() -> dict[str, Any]:
     # Disable the singleton daemon so this subprocess does not become a proxy
     # to some unrelated daemon already running on the developer's machine
     # (which would return that daemon's server_info, not ours). Workspace
-    # coordination is off too: this server uses the real storage root, and the
-    # contract checks here must not leave a coordination database behind there.
-    env = {**os.environ, "TQMEMORY_DAEMON_DISABLE": "1", "TQMEMORY_WORKSPACE_DISABLE": "1"}
+    # coordination is off too: the contract is checked without it.
+    env = {**os.environ, "TQMEMORY_WORLD_MODEL": "", "TQMEMORY_DAEMON_DISABLE": "1", "TQMEMORY_WORKSPACE_DISABLE": "1", **STORAGE}
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "turbo_memory_mcp", "serve"],
@@ -64,7 +66,6 @@ def collect_server_contract() -> dict[str, Any]:
 def test_tool_catalog_is_exact() -> None:
     contract = collect_server_contract()
 
-    assert list(CURRENT_TOOL_NAMES) == EXPECTED_TOOL_NAMES
     assert contract["tool_names"] == EXPECTED_TOOL_NAMES
 
 
@@ -100,7 +101,7 @@ def test_server_info_payload_fields() -> None:
     assert payload["default_write_scope"] == "project"
     assert payload["default_query_mode"] == "project"
     assert payload["query_modes"] == ["project", "global", "hybrid"]
-    assert payload["storage_root"] == str(resolve_storage_root())
+    assert payload["storage_root"] == str(resolve_storage_root(STORAGE))
     assert payload["current_project"] == expected_project
     assert payload["hydrate_modes"] == ["default", "related"]
     assert set(payload["storage_stats"]) == {"project", "global"}
@@ -125,7 +126,7 @@ def test_self_test_summarises_namespace_contract() -> None:
     install_contract = build_install_contract()
 
     assert payload["status"] == "ok"
-    assert payload["tool_count"] == len(CURRENT_TOOL_NAMES)
+    assert payload["tool_count"] == len(EXPECTED_TOOL_NAMES)
     assert payload["tool_names"] == EXPECTED_TOOL_NAMES
     assert payload["runtime_command"] == "turbo-memory-mcp serve"
     assert payload["package_name"] == "turbo-quant-memory"
@@ -139,7 +140,7 @@ def test_self_test_summarises_namespace_contract() -> None:
         "Cursor",
         "OpenCode",
     ]
-    assert payload["storage_root"] == str(resolve_storage_root())
+    assert payload["storage_root"] == str(resolve_storage_root(STORAGE))
     assert payload["namespace_contract"]["default_write_scope"] == "project"
     assert payload["namespace_contract"]["default_query_mode"] == "project"
     assert payload["namespace_contract"]["query_modes"] == ["project", "global", "hybrid"]

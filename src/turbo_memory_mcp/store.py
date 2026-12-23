@@ -9,12 +9,14 @@ import sys
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
 
 from . import __version__
+from .file_lock import when_free
 from .identity import ProjectIdentity, _ensure_safe_id
 from .project_catalog import bound_identity, selected_identity
 
@@ -24,6 +26,7 @@ PROJECT_SCOPE = "project"
 GLOBAL_SCOPE = "global"
 NOTE_SOURCE_KIND = "memory_note"
 MARKDOWN_SOURCE_KIND = "markdown"
+WORLD_SOURCE_KIND = "world"
 NOTE_KINDS = ("decision", "lesson", "handoff", "pattern")
 DEFAULT_NOTE_KIND = "lesson"
 ACTIVE_NOTE_STATUS = "active"
@@ -166,6 +169,12 @@ class MemoryStore:
 
     def read_secrets_manifest(self) -> dict[str, Any] | None:
         return _read_json_if_exists(self.secrets_manifest_path())
+
+    def world_manifest_path(self, project_id: str | None = None) -> Path:
+        return self.project_dir(project_id) / "world" / "manifest.json"
+
+    def read_world_manifest(self, project_id: str | None = None) -> dict[str, Any] | None:
+        return _read_json_if_exists(self.world_manifest_path(project_id))
 
     def ensure_layout(self) -> None:
         self._ensure_fresh_secrets_marker()
@@ -694,7 +703,17 @@ class MemoryStore:
             return self.read_project_note(item_id, project_id)
         if block_exists:
             return self.read_markdown_block(item_id, project_id)
+        element = next((record for record in self.list_world_elements(project_id) if record["id"] == item_id), None)
+        if element is not None:
+            return {**element, "source_kind": WORLD_SOURCE_KIND}
         raise FileNotFoundError(f"Project item not found: {item_id}")
+
+    def list_world_elements(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        """World-model elements that are not retired; empty when the project has no world model."""
+
+        from .world.store import list_world_records
+
+        return list_world_records(self, project_id)
 
     def list_markdown_blocks(
         self,
@@ -1208,8 +1227,7 @@ def _dir_has_records(path: Path) -> bool:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return json.loads(when_free(partial(path.read_text, encoding="utf-8")))
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -1249,7 +1267,7 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
             temp_path = Path(handle.name)
-        os.replace(temp_path, path)
+        when_free(partial(os.replace, temp_path, path))
     finally:
         if temp_path is not None and temp_path.exists():
             temp_path.unlink(missing_ok=True)
@@ -1273,6 +1291,7 @@ __all__ = [
     "RETRIEVAL_FORMAT_VERSION",
     "SUPERSEDED_NOTE_STATUS",
     "USAGE_STATS_FORMAT_VERSION",
+    "WORLD_SOURCE_KIND",
     "MemoryStore",
     "generate_note_id",
     "normalize_note_status",
