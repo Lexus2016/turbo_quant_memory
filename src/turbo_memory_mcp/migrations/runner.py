@@ -279,6 +279,9 @@ def _read_current_version(store: MemoryStore, subsystem: Subsystem) -> int:
         except OSError:
             return 0
         return 1 if has_projects else 0
+    if subsystem is Subsystem.WORLD:
+        # No manifest means the project has no world model yet: nothing to upgrade.
+        return _version_from(store.read_world_manifest())
     raise ValueError(f"Unknown subsystem: {subsystem!r}")
 
 
@@ -348,6 +351,9 @@ def _bump_manifest(store: MemoryStore, subsystem: Subsystem, new_version: int) -
     if subsystem is Subsystem.SECRETS:
         path = store.secrets_manifest_path()
         _bump_one(path, store.read_secrets_manifest(), new_version, timestamp)
+        return
+    if subsystem is Subsystem.WORLD:
+        _bump_one(store.world_manifest_path(), store.read_world_manifest(), new_version, timestamp)
         return
     raise ValueError(f"Unknown subsystem: {subsystem!r}")
 

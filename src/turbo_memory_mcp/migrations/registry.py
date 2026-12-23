@@ -32,6 +32,7 @@ class Subsystem(StrEnum):
     USAGE_STATS = "usage_stats"
     NOTES = "notes"
     SECRETS = "secrets"
+    WORLD = "world"
 
 
 MigrationFunc = Callable[["MemoryStore"], None]
@@ -142,6 +143,7 @@ def latest_version(subsystem: Subsystem) -> int:
     """
     # Avoid a circular import at module load time.
     from .. import store as _store
+    from ..world.schema import WORLD_FORMAT_VERSION
 
     constant_map = {
         Subsystem.MARKDOWN: _store.MARKDOWN_FORMAT_VERSION,
@@ -149,6 +151,7 @@ def latest_version(subsystem: Subsystem) -> int:
         Subsystem.USAGE_STATS: _store.USAGE_STATS_FORMAT_VERSION,
         Subsystem.NOTES: _store.NOTES_FORMAT_VERSION,
         Subsystem.SECRETS: _store.SECRETS_FORMAT_VERSION,
+        Subsystem.WORLD: WORLD_FORMAT_VERSION,
     }
     base = int(constant_map.get(subsystem, 1))
     registry_max = max(

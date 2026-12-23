@@ -1,0 +1,350 @@
+"""The one place that defines the world model: kinds, fields, statuses, transitions, limits, errors.
+
+Validation, the MCP tool texts and the documentation tables all derive from
+this module. Other modules import names from here and never repeat a value.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+WORLD_FORMAT_VERSION = 1
+
+KIND_MAP_NODE = "map_node"
+KIND_RULE = "rule"
+KIND_PROCEDURE = "procedure"
+KINDS = (KIND_MAP_NODE, KIND_RULE, KIND_PROCEDURE)
+
+HYPOTHESIS = "hypothesis"
+CONFIRMED = "confirmed"
+CONTRADICTED = "contradicted"
+RETIRED = "retired"
+DRAFT = "draft"
+VERIFIED = "verified"
+DEGRADED = "degraded"
+
+_KNOWLEDGE_TRANSITIONS: dict[str, frozenset[str]] = {
+    HYPOTHESIS: frozenset({HYPOTHESIS, CONFIRMED, CONTRADICTED, RETIRED}),
+    CONFIRMED: frozenset({HYPOTHESIS, CONFIRMED, CONTRADICTED, RETIRED}),
+    CONTRADICTED: frozenset({HYPOTHESIS, CONFIRMED, CONTRADICTED, RETIRED}),
+    RETIRED: frozenset({HYPOTHESIS, CONFIRMED}),
+}
+_PROCEDURE_TRANSITIONS: dict[str, frozenset[str]] = {
+    DRAFT: frozenset({DRAFT, VERIFIED, RETIRED}),
+    VERIFIED: frozenset({DRAFT, VERIFIED, DEGRADED, RETIRED}),
+    DEGRADED: frozenset({DRAFT, VERIFIED, DEGRADED, RETIRED}),
+    RETIRED: frozenset({DRAFT}),
+}
+# Allowed status changes per kind. A new content version may move a knowledge
+# element back to ``hypothesis`` and a procedure back to ``draft``; only the
+# server moves an element to a trusted status.
+TRANSITIONS: dict[str, dict[str, frozenset[str]]] = {
+    KIND_MAP_NODE: _KNOWLEDGE_TRANSITIONS,
+    KIND_RULE: _KNOWLEDGE_TRANSITIONS,
+    KIND_PROCEDURE: _PROCEDURE_TRANSITIONS,
+}
+INITIAL_STATUS = {KIND_MAP_NODE: HYPOTHESIS, KIND_RULE: HYPOTHESIS, KIND_PROCEDURE: DRAFT}
+TRUSTED_STATUSES = frozenset({CONFIRMED, VERIFIED})
+
+NODE_TYPES = ("screen", "command", "api", "file", "service")
+
+EFFECTS_NONE = "none"
+EFFECTS_LOCAL = "local"
+EFFECTS_EXTERNAL = "external"
+EFFECTS = (EFFECTS_NONE, EFFECTS_LOCAL, EFFECTS_EXTERNAL)
+
+OUTCOME_SUCCESS = "success"
+OUTCOME_FAILURE = "failure"
+OUTCOME_UNKNOWN = "unknown"
+OUTCOMES = (OUTCOME_SUCCESS, OUTCOME_FAILURE, OUTCOME_UNKNOWN)
+SOURCE_HUMAN = "human"
+SOURCE_CHECK = "check"
+SOURCE_AGENT = "agent"
+OUTCOME_SOURCES = (SOURCE_HUMAN, SOURCE_CHECK, SOURCE_AGENT)
+TRUSTED_SOURCES = frozenset({SOURCE_HUMAN, SOURCE_CHECK})
+
+OPS = ("create", "revise", "merge", "confirm", "contradict", "retire")
+
+# Learning state of an episode. ``urgent`` asks for consolidation at once (a
+# correction, a failure, a mismatch); ``routine`` waits for LEARNING_BATCH tasks.
+LEARN_URGENT = "urgent"
+LEARN_ROUTINE = "routine"
+LEARN_DONE = "done"
+LEARN_NONE = "none"
+
+DEFAULT_BUDGET_TOKENS = 1500
+MIN_BUDGET_TOKENS = 100
+MAX_BUDGET_TOKENS = 20_000
+EPISODE_IDLE_SECONDS = 30 * 60
+EPISODE_RETENTION_DAYS = 90
+UNCONFIRMED_STALE_DAYS = 90
+LEARNING_BATCH = 5
+LEARNING_MAX_EPISODES = 3
+LEARNING_MAX_TOKENS = 800
+LEARNING_MIN_CALL_GAP = 5
+REPEATS_FOR_PROCEDURE = 3
+FAILURES_TO_DEGRADE = 2
+DEFAULT_TIMEOUT_S = 60
+MAX_TIMEOUT_S = 600
+MAX_STREAM_BYTES = 64 * 1024
+MAX_CODE_BYTES = 256 * 1024
+# A procedure exits with this code (sysexits EX_TEMPFAIL) when an external
+# service it needs is unavailable. Such a run is recorded but never counted as
+# a failure of the procedure.
+EXIT_SERVICE_UNAVAILABLE = 75
+MAX_TEXT_CHARS = 4000
+MAX_LIST_ITEMS = 50
+MAX_KEY_CHARS = 80
+
+ERR_DUPLICATE_KEY = "duplicate_key"
+ERR_VERSION_CONFLICT = "version_conflict"
+ERR_MISSING_EVIDENCE = "missing_evidence"
+ERR_INVALID_SCHEMA = "invalid_schema"
+ERR_EPISODE_CLOSED = "episode_closed"
+ERR_SECRET_IN_PAYLOAD = "secret_in_payload"
+ERR_NOT_FOUND = "not_found"
+ERR_MODEL_DAMAGED = "model_damaged"
+ERROR_CODES = (
+    ERR_DUPLICATE_KEY, ERR_VERSION_CONFLICT, ERR_MISSING_EVIDENCE, ERR_INVALID_SCHEMA,
+    ERR_EPISODE_CLOSED, ERR_SECRET_IN_PAYLOAD, ERR_NOT_FOUND, ERR_MODEL_DAMAGED,
+)
+
+# Fields of each kind's content. ``text`` is a required non-empty string,
+# ``texts`` a list of strings that may be empty.
+CONTENT_FIELDS: dict[str, dict[str, str]] = {
+    KIND_RULE: {"when": "text", "then": "text", "why": "text", "exceptions": "texts", "acceptance": "text"},
+    KIND_MAP_NODE: {"node_type": "node_type", "purpose": "text", "actions": "actions"},
+    KIND_PROCEDURE: {
+        "goal": "text", "input_schema": "json_schema", "output_schema": "json_schema",
+        "preconditions": "conditions", "postconditions": "conditions", "effects": "effects",
+        "secrets": "secret_names", "timeout_s": "timeout", "rule_keys": "keys", "code_sha256": "sha256",
+        "tests_sha256": "sha256",
+    },
+}
+# Fields a caller may leave out; everything else in CONTENT_FIELDS is required.
+OPTIONAL_DEFAULTS: dict[str, dict[str, Any]] = {
+    KIND_RULE: {"exceptions": []},
+    KIND_MAP_NODE: {"actions": []},
+    KIND_PROCEDURE: {
+        "preconditions": [], "postconditions": [], "secrets": [], "timeout_s": DEFAULT_TIMEOUT_S, "rule_keys": [],
+    },
+}
+ACTION_FIELDS: dict[str, str] = {"trigger": "text", "preconditions": "texts", "expected_effect": "text"}
+# What a procedure condition may check. ``note`` is shown to the reader and checks nothing.
+CONDITION_KINDS = ("program", "file", "input_file", "output_file", "note")
+
+_KEY_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_SECRET_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_EVIDENCE_RE = re.compile(r"(episode|note|file):(.+)", re.DOTALL)
+
+
+class WorldError(ValueError):
+    """A refused world-model request, reported to the caller as ``code``, ``message`` and ``hint``."""
+
+    def __init__(self, code: str, message: str, hint: str, **details: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.details = details
+
+    def payload(self) -> dict[str, Any]:
+        return {"code": self.code, "message": self.message, "hint": self.hint, **self.details}
+
+
+def invalid(message: str, hint: str = "Fix the named field and send the call again.") -> WorldError:
+    return WorldError(ERR_INVALID_SCHEMA, message, hint)
+
+
+def element_id_for(kind: str, key: str) -> str:
+    """A stable id: one (kind, key) pair is one element for the life of the project."""
+
+    return f"{kind}-{hashlib.sha256(f'{kind}:{key}'.encode()).hexdigest()[:12]}"
+
+
+def check_transition(kind: str, current: str, target: str) -> None:
+    if target not in TRANSITIONS[kind][current]:
+        raise invalid(f"a {kind} cannot go from {current} to {target}")
+
+
+def normalize_key(value: Any) -> str:
+    key = str(value or "").strip().lower()
+    if len(key) > MAX_KEY_CHARS or not _KEY_RE.fullmatch(key):
+        raise invalid(
+            f"key {str(value)[:MAX_KEY_CHARS]!r} is not valid",
+            f"Use a short stable latin name: a-z, 0-9, '_', '-', '.', at most {MAX_KEY_CHARS} characters.",
+        )
+    return key
+
+
+def normalize_kind(value: Any) -> str:
+    kind = str(value or "").strip().lower()
+    if kind not in KINDS:
+        raise invalid(f"kind must be one of: {', '.join(KINDS)}")
+    return kind
+
+
+def text_field(value: Any, field: str, *, required: bool = True) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise invalid(f"{field} must be a string")
+    text = value.strip()
+    if required and not text:
+        raise invalid(f"{field} must not be empty")
+    if len(text) > MAX_TEXT_CHARS:
+        raise invalid(f"{field} is longer than {MAX_TEXT_CHARS} characters", "Keep one fact per element; shorten it.")
+    return text
+
+
+def _list_field(value: Any, field: str) -> list[Any]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise invalid(f"{field} must be a list")
+    if len(value) > MAX_LIST_ITEMS:
+        raise invalid(f"{field} has more than {MAX_LIST_ITEMS} items")
+    return list(value)
+
+
+def text_list(value: Any, field: str) -> list[str]:
+    return [text_field(item, f"{field}[{index}]") for index, item in enumerate(_list_field(value, field))]
+
+
+def _object(value: Any, field: str, allowed: Sequence[str]) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise invalid(f"{field} must be an object")
+    unknown = sorted(str(name) for name in value if name not in allowed)
+    if unknown:
+        raise invalid(f"{field} has unknown fields: {', '.join(unknown)}", f"Allowed fields: {', '.join(allowed)}.")
+    return dict(value)
+
+
+def _json_schema(value: Any, field: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise invalid(f"{field} must be a JSON Schema object")
+    schema = dict(value)
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise invalid(f"{field} is not a valid JSON Schema: {exc.message}") from None
+    if "$ref" in json.dumps(schema) and re.search(r'"\$ref":\s*"(?!#)', json.dumps(schema)):
+        raise invalid(f"{field} may only use local '#...' references", "Inline the referenced schema.")
+    return schema
+
+
+def _action(value: Any, field: str) -> dict[str, Any]:
+    action = _object(value, field, tuple(ACTION_FIELDS))
+    return {
+        "trigger": text_field(action.get("trigger"), f"{field}.trigger"),
+        "preconditions": text_list(action.get("preconditions", []), f"{field}.preconditions"),
+        "expected_effect": text_field(action.get("expected_effect"), f"{field}.expected_effect"),
+    }
+
+
+def _condition(value: Any, field: str) -> dict[str, str]:
+    if isinstance(value, str):
+        return {"note": text_field(value, field)}
+    condition = _object(value, field, CONDITION_KINDS)
+    if len(condition) != 1:
+        raise invalid(f"{field} must have exactly one of: {', '.join(CONDITION_KINDS)}")
+    name, target = next(iter(condition.items()))
+    return {name: text_field(target, f"{field}.{name}")}
+
+
+def _field(rule: str, value: Any, name: str) -> Any:
+    if rule == "text":
+        return text_field(value, name)
+    if rule == "texts":
+        return text_list(value, name)
+    if rule == "node_type":
+        node_type = text_field(value, name).lower()
+        if node_type not in NODE_TYPES:
+            raise invalid(f"{name} must be one of: {', '.join(NODE_TYPES)}")
+        return node_type
+    if rule == "actions":
+        return [_action(item, f"{name}[{index}]") for index, item in enumerate(_list_field(value, name))]
+    if rule == "json_schema":
+        return _json_schema(value, name)
+    if rule == "conditions":
+        return [_condition(item, f"{name}[{index}]") for index, item in enumerate(_list_field(value, name))]
+    if rule == "effects":
+        effects = text_field(value, name).lower()
+        if effects not in EFFECTS:
+            raise invalid(
+                f"{name} must be one of: {', '.join(EFFECTS)}",
+                "Use 'external' for anything that sends, publishes, deletes remotely or pays.",
+            )
+        return effects
+    if rule == "secret_names":
+        names = text_list(value, name)
+        for secret in names:
+            if not _SECRET_NAME_RE.fullmatch(secret):
+                raise invalid(f"{name}: {secret!r} is not a vault secret name", "List names only, never values.")
+        return names
+    if rule == "timeout":
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_TIMEOUT_S:
+            raise invalid(f"{name} must be a whole number of seconds from 1 to {MAX_TIMEOUT_S}")
+        return value
+    if rule == "keys":
+        return list(dict.fromkeys(normalize_key(item) for item in _list_field(value, name)))
+    if rule == "sha256":
+        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+            raise invalid(f"{name} must be a sha256 hex digest")
+        return value
+    raise AssertionError(f"no validator for field type {rule!r}")
+
+
+def validate_content(kind: str, content: Any) -> dict[str, Any]:
+    """Return the normalized content of one element, or raise ``invalid_schema``."""
+
+    fields = CONTENT_FIELDS[kind]
+    given = _object(content, "content", tuple(fields))
+    defaults = OPTIONAL_DEFAULTS[kind]
+    result: dict[str, Any] = {}
+    for name, rule in fields.items():
+        value = given.get(name)
+        if value is None:
+            if name not in defaults:
+                raise invalid(
+                    f"content.{name} is required for a {kind}", f"A {kind} needs: {', '.join(fields)}."
+                )
+            value = defaults[name]
+        result[name] = _field(rule, value, f"content.{name}")
+    return result
+
+
+def parse_evidence(value: Any) -> tuple[str, str]:
+    """Split ``episode:<id>``, ``note:<id>`` or ``file:<relative path>`` (``scheme://`` is accepted too)."""
+
+    match = _EVIDENCE_RE.fullmatch(str(value or "").strip())
+    target = match.group(2).removeprefix("//").strip() if match else ""
+    if match is None or not target:
+        raise WorldError(
+            ERR_MISSING_EVIDENCE,
+            f"evidence {str(value)[:120]!r} is not a reference",
+            "Use episode:<id>, note:<id> or file:<path relative to the project>.",
+        )
+    return match.group(1), target
+
+
+def title_of(kind: str, key: str, content: Mapping[str, Any]) -> str:
+    summary = {KIND_RULE: "then", KIND_MAP_NODE: "purpose", KIND_PROCEDURE: "goal"}[kind]
+    text = " ".join(str(content.get(summary, "")).split())
+    return f"{key}: {text[:80].rstrip()}…" if len(text) > 80 else f"{key}: {text}"
+
+
+def estimate_tokens(text: str) -> int:
+    """A deliberately high estimate, so a budget holds for any model's tokenizer.
+
+    Latin text and JSON run at about 3-4 characters per token, Cyrillic at about 2.
+    """
+
+    ascii_chars = sum(1 for char in text if char.isascii())
+    return -(-ascii_chars * 10 // 30) + -(-(len(text) - ascii_chars) * 10 // 18)

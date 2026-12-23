@@ -24,6 +24,7 @@ from ..store import (
     MARKDOWN_SOURCE_KIND,
     NOTE_SOURCE_KIND,
     PROJECT_SCOPE,
+    WORLD_SOURCE_KIND,
     MemoryStore,
 )
 from ..telemetry import record_semantic_search_usage
@@ -93,6 +94,9 @@ def _sum_raw_source_bytes(store: MemoryStore, items: list[dict[str, object]]) ->
             if source_kind == NOTE_SOURCE_KIND:
                 note = store.read_note(str(item["item_id"]), scope)
                 total += len(str(note["content"]).encode("utf-8"))
+                continue
+            if source_kind == WORLD_SOURCE_KIND:
+                total += Path(str(item["source_path"])).stat().st_size
                 continue
             if source_kind == MARKDOWN_SOURCE_KIND and item.get("block_id"):
                 block = store.read_markdown_block(str(item["block_id"]))

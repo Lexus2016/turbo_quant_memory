@@ -246,6 +246,8 @@ def collect_index_status(
     root_count = int(project_stats["markdown_root_count"])
     file_count = int(project_stats["markdown_file_count"])
     block_count = int(project_stats["markdown_block_count"])
+    # World elements share the project index; without a world model this is zero.
+    world_count = len(store.list_world_elements())
     project_note_count = int(project_stats["note_count"])
     project_row_count = int(project_stats["retrieval_row_count"])
     global_note_count = int(global_stats["note_count"])
@@ -254,7 +256,7 @@ def collect_index_status(
         project_markdown_manifest is None
         or int(project_markdown_manifest.get("format_version", 0)) != MARKDOWN_FORMAT_VERSION
     )
-    project_retrieval_format_stale = (block_count + project_note_count) > 0 and (
+    project_retrieval_format_stale = (block_count + project_note_count + world_count) > 0 and (
         project_retrieval_manifest is None
         or int(project_retrieval_manifest.get("format_version", 0)) != RETRIEVAL_FORMAT_VERSION
     )
@@ -263,13 +265,13 @@ def collect_index_status(
         or int(global_retrieval_manifest.get("format_version", 0)) != RETRIEVAL_FORMAT_VERSION
     )
 
-    if root_count == 0 and file_count == 0 and block_count == 0 and project_note_count == 0:
+    if root_count == 0 and file_count == 0 and block_count == 0 and project_note_count + world_count == 0:
         project_freshness = "empty"
     elif root_count > 0 and file_count == 0 and block_count == 0:
         project_freshness = "not_indexed"
     elif freshness_report["is_stale"] or project_markdown_format_stale or project_retrieval_format_stale:
         project_freshness = "stale"
-    elif project_row_count == block_count + project_note_count:
+    elif project_row_count == block_count + project_note_count + world_count:
         project_freshness = "fresh"
     else:
         project_freshness = "stale"

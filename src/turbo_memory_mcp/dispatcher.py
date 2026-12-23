@@ -60,6 +60,18 @@ from .tools.secrets import (
     _tool_list_secrets,
     _tool_set_secret,
 )
+from .tools.world import (
+    _tool_consolidation_queue,
+    _tool_finish_task,
+    _tool_get_world_element,
+    _tool_record_observation,
+    _tool_start_task,
+    _tool_update_world_model,
+    _tool_world_model_status,
+    _tool_world_session_end,
+    _tool_world_session_start,
+    attach_learning,
+)
 
 Dispatcher = Callable[[str, Mapping[str, Any]], Any]
 
@@ -126,6 +138,16 @@ TOOL_HANDLERS: dict[str, Callable[..., Any]] = {
     "get_secret": _tool_get_secret,
     "list_secrets": _tool_list_secrets,
     "delete_secret": _tool_delete_secret,
+    "start_task": _tool_start_task,
+    "record_observation": _tool_record_observation,
+    "finish_task": _tool_finish_task,
+    "consolidation_queue": _tool_consolidation_queue,
+    "update_world_model": _tool_update_world_model,
+    "get_world_element": _tool_get_world_element,
+    "world_model_status": _tool_world_model_status,
+    # Called by the server itself; the MCP catalog does not offer them.
+    "world_session_start": _tool_world_session_start,
+    "world_session_end": _tool_world_session_end,
 }
 
 
@@ -174,6 +196,23 @@ def _lock_project_identity(
         return project.project_id, project.identity_kind == "folder_binding"
     except Exception:
         return None, False
+
+
+def _run(tool: str, handler: Callable[..., Any], kwargs: dict[str, Any], cwd: Any, environ: Any) -> Any:
+    """Run one handler; for a client with the world model, add its learning block to the result.
+
+    The block is an addition: whatever goes wrong with it, the tool's own result is returned.
+    """
+
+    result = handler(kwargs, cwd=cwd, environ=environ)
+    context = kwargs.get("_world")
+    if not isinstance(context, Mapping):
+        return result
+    try:
+        return attach_learning(tool, kwargs, result, context, cwd=cwd, environ=environ)
+    except Exception as exc:
+        _startup_log(f"learning block skipped for {tool!r}: {type(exc).__name__}: {exc}")
+        return result
 
 
 def make_local_dispatcher(
@@ -249,7 +288,7 @@ def make_local_dispatcher(
                 ):
                     subject = "selection" if selected_project_id is not None else "binding"
                     raise ValueError(f"Project {subject} changed while waiting for the memory lock; retry after checking it")
-                return handler(merged_kwargs, cwd=resolved_cwd, environ=resolved_environ)
+                return _run(tool, handler, merged_kwargs, resolved_cwd, resolved_environ)
         lock = dispatch_lock
         acquired = lock.acquire(timeout=timeout) if timeout > 0 else lock.acquire()
         if not acquired:
@@ -273,7 +312,7 @@ def make_local_dispatcher(
             ):
                 subject = "selection" if selected_project_id is not None else "binding"
                 raise ValueError(f"Project {subject} changed while waiting for the memory lock; retry after checking it")
-            return handler(merged_kwargs, cwd=resolved_cwd, environ=resolved_environ)
+            return _run(tool, handler, merged_kwargs, resolved_cwd, resolved_environ)
         finally:
             # Restore rather than clear: RLock is reentrant, so a nested
             # dispatch must hand the slot back to its caller, not blank it.

@@ -10,7 +10,8 @@ from .contracts import (
     build_hydrated_note_item_payload,
     build_hydration_payload,
 )
-from .store import GLOBAL_SCOPE, MARKDOWN_SOURCE_KIND, PROJECT_SCOPE, MemoryStore
+from .store import GLOBAL_SCOPE, MARKDOWN_SOURCE_KIND, PROJECT_SCOPE, WORLD_SOURCE_KIND, MemoryStore
+from .world.store import WorldStore
 
 HYDRATE_WINDOWS = {
     "default": {"before": 1, "after": 1},
@@ -48,6 +49,8 @@ def hydrate(
     item = store.resolve_project_item(resolved_item_id)
     if item["source_kind"] == MARKDOWN_SOURCE_KIND:
         return _hydrate_markdown(store, resolved_item_id, mode=resolved_mode)
+    if item["source_kind"] == WORLD_SOURCE_KIND:
+        return _hydrate_world_element(store, item, mode=resolved_mode)
     return _hydrate_note(
         item,
         source_path=str(store.note_source_path(item)),
@@ -85,6 +88,21 @@ def _hydrate_markdown(
         neighbors_before=neighbors_before,
         neighbors_after=neighbors_after,
         neighbor_window=neighborhood["neighbor_window"],
+    )
+
+
+def _hydrate_world_element(store: MemoryStore, element: dict[str, Any], *, mode: str) -> dict[str, Any]:
+    path = WorldStore(store).version_path(element["id"], int(element["version"]))
+    item = {
+        "scope": PROJECT_SCOPE,
+        "project_id": store.project.project_id,
+        "project_name": store.project.project_name,
+        "item_id": element["id"],
+        "source_path": str(path),
+        **element,
+    }
+    return build_hydration_payload(
+        mode=mode, item=item, neighbors_before=[], neighbors_after=[], neighbor_window={"before": 0, "after": 0},
     )
 
 

@@ -86,6 +86,9 @@ class _FakeStore:
     def list_markdown_blocks(self, *_a: Any, **_k: Any) -> list[dict[str, Any]]:
         return [{"block_id": bid} for bid in self._block_ids]
 
+    def list_world_elements(self) -> list[dict[str, str]]:
+        return []
+
     def list_markdown_block_ids(self, *_a: Any, **_k: Any) -> list[str]:
         return sorted(self._block_ids)
 

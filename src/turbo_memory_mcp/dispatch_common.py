@@ -58,7 +58,7 @@ def _resolve_dispatch_lock_timeout(environ: Mapping[str, str] | None = None) -> 
 # the '<scheme>://<rest>' form. This is exactly where agents typo 'note:abc' for
 # 'note://abc'. Other schemes (mailto:, urn:, tel:, ...) are accepted in the
 # bare '<scheme>:<rest>' form per RFC 3986.
-_HIERARCHICAL_ENTITY_SCHEMES = frozenset({"note", "file", "issue", "task", "http", "https"})
+_HIERARCHICAL_ENTITY_SCHEMES = frozenset({"note", "file", "issue", "task", "world", "http", "https"})
 
 
 def _is_entity_uri(value: str) -> bool:

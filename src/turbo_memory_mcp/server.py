@@ -54,6 +54,7 @@ from .index_maintenance import IndexMaintenance
 from .index_sync import DEFAULT_REFRESHER
 from .locks import DEFAULT_SCOPE_LOCKS
 from .mcp_app import build_server
+from .mcp_world import WorldSession
 from .migrations import format_pending_warning
 from .store import resolve_storage_root
 from .tools.docs import (
@@ -450,6 +451,17 @@ def _gate_primary_ready(ready: threading.Event) -> None:
     ready.set()
 
 
+def _serve_stdio(dispatcher: Dispatcher, workspace: WorkspaceRuntime | None) -> None:
+    """Serve one client until it disconnects, then close the tasks it left open."""
+
+    world = WorldSession.from_env()
+    try:
+        build_server(dispatcher, workspace=workspace, world=world).run(transport="stdio")
+    finally:
+        if world is not None:
+            world.end(dispatcher)
+
+
 def _run_primary(bootstrap: BootstrapResult) -> None:
     endpoint = bootstrap.endpoint
     assert endpoint is not None  # guarded by run_stdio_server
@@ -478,7 +490,7 @@ def _run_primary(bootstrap: BootstrapResult) -> None:
         _gate_primary_ready(ready)
         maintenance = IndexMaintenance(resolve_storage_root(), DEFAULT_SCOPE_LOCKS)
         maintenance.start()
-        build_server(dispatcher, workspace=workspace).run(transport="stdio")
+        _serve_stdio(dispatcher, workspace)
     except BaseException as exc:
         _reraise_unless_stdio_disconnect(exc)
     finally:
@@ -523,7 +535,7 @@ def _run_proxy(bootstrap: BootstrapResult) -> None:
     workspace: WorkspaceRuntime | None = None
     try:
         workspace = WorkspaceRuntime.start()
-        build_server(runtime, workspace=workspace).run(transport="stdio")
+        _serve_stdio(runtime, workspace)
     except BaseException as exc:
         _reraise_unless_stdio_disconnect(exc)
     finally:
@@ -538,7 +550,7 @@ def _run_standalone() -> None:
     workspace: WorkspaceRuntime | None = None
     try:
         workspace = WorkspaceRuntime.start()
-        build_server(dispatcher, workspace=workspace).run(transport="stdio")
+        _serve_stdio(dispatcher, workspace)
     except BaseException as exc:
         _reraise_unless_stdio_disconnect(exc)
     finally:

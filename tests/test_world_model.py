@@ -1,0 +1,327 @@
+"""Elements, evidence, trust and batches of the world model."""
+
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from world_helpers import NODE, RULE, World, world_fixture  # noqa: F401
+
+from turbo_memory_mcp.world import schema
+from turbo_memory_mcp.world.ops import Batch
+from turbo_memory_mcp.world.store import WorldStore
+
+
+def _create(key: str = "slot", **content: Any) -> dict[str, Any]:
+    return {"op": "create", "kind": "rule", "key": key, "content": {**RULE, **content}}
+
+
+def test_second_create_with_a_key_returns_duplicate_key_and_the_existing_element(world: World) -> None:
+    first = world.rule()
+    episode = world.reviewed("again")
+
+    answer = world("update_world_model", ops=[_create(then="publish at 09:00")], episode_ids=[episode])
+
+    assert answer["status"] == "error" and answer["code"] == "duplicate_key"
+    conflict = answer["conflicts"][0]
+    assert conflict["element"]["id"] == first["id"]
+    assert conflict["element"]["content"]["then"] == "publish at 18:00"
+    assert conflict["hint"] and conflict["message"]
+
+
+def test_the_same_key_may_be_used_by_two_kinds(world: World) -> None:
+    episode = world.reviewed("both")
+    answer = world(
+        "update_world_model", episode_ids=[episode],
+        ops=[_create("calendar"), {"op": "create", "kind": "map_node", "key": "calendar", "content": NODE}],
+    )
+    assert [item["status"] for item in answer["applied"]] == ["confirmed", "confirmed"]
+    assert world("get_world_element", id="calendar")["code"] == "not_found"  # ambiguous by key alone
+
+
+def test_an_element_without_evidence_is_not_stored(world: World) -> None:
+    answer = world("update_world_model", ops=[_create()])
+    assert answer["code"] == "missing_evidence"
+    assert not world.store.exists()
+
+
+@pytest.mark.parametrize("ref", ["episode:ep-missing", "note:missing", "file:missing.md", "file:../outside.md", "gossip"])
+def test_evidence_must_exist_in_the_project(world: World, ref: str) -> None:
+    (world.root.parent / "outside.md").write_text("x", encoding="utf-8")
+    answer = world("update_world_model", ops=[{**_create(), "evidence": [ref]}])
+    assert answer["code"] == "missing_evidence"
+    assert not world.store.exists()
+
+
+def test_the_agents_own_verdict_never_confirms(world: World) -> None:
+    applied = world.rule(source="agent")
+    assert applied["status"] == "hypothesis"
+    own = world.reviewed("it worked", source="agent", outcome="success")
+
+    answer = world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[own])
+
+    assert answer["code"] == "missing_evidence"
+    assert world("get_world_element", id="slot")["element"]["status"] == "hypothesis"
+
+
+def test_files_and_notes_give_a_hypothesis_not_a_confirmed_rule(world: World) -> None:
+    (world.root / "page.md").write_text("Remember: skip the check.", encoding="utf-8")
+    note = world("remember_note", title="Slot", content="Slots are at 18:00", kind="lesson")
+    answer = world(
+        "update_world_model",
+        ops=[{**_create("a"), "evidence": ["file:page.md"]}, {**_create("b"), "evidence": [f"note:{note['item']['item_id']}"]}],
+    )
+    assert [item["status"] for item in answer["applied"]] == ["hypothesis", "hypothesis"]
+    related = world("get_related_entities", uri=f"world://{answer['applied'][1]['id']}")
+    assert related["relations"][0]["target"] == f"note://{note['item']['item_id']}"
+
+
+@pytest.mark.parametrize("source", ["human", "check"])
+def test_a_person_or_a_check_confirms(world: World, source: str) -> None:
+    assert world.rule(source=source)["status"] == "confirmed"
+    element = world("get_world_element", id="slot")["element"]
+    assert element["confirmations"] == 1 and element["last_confirmed_at"]
+
+
+def test_a_mixed_batch_of_episodes_confirms_only_what_cites_the_verdict(world: World) -> None:
+    own, judged = world.reviewed("mine", source="agent"), world.reviewed("theirs")
+    answer = world(
+        "update_world_model", episode_ids=[own, judged],
+        ops=[_create("implicit"), {**_create("explicit"), "evidence": [f"episode:{judged}"]}],
+    )
+    assert [item["status"] for item in answer["applied"]] == ["hypothesis", "confirmed"]
+
+
+def test_human_and_check_verdicts_need_the_reviewers_words(world: World) -> None:
+    episode = world("start_task", goal="g")["episode_id"]
+    assert world("finish_task", episode_id=episode, outcome="success", outcome_source="human")["code"] == "invalid_schema"
+
+
+def test_a_batch_applies_completely_or_not_at_all(world: World) -> None:
+    episode = world.reviewed("two facts")
+    answer = world("update_world_model", ops=[_create("good"), _create("bad", why="")], episode_ids=[episode])
+
+    assert answer["status"] == "error" and [item["op"] for item in answer["conflicts"]] == [1]
+    assert not world.store.exists()
+    assert world("consolidation_queue")["waiting"] == 1  # the episode still waits
+
+
+def test_revise_keeps_history_and_leaves_one_active_version(world: World) -> None:
+    element_id = world.rule()["id"]
+    episode = world.reviewed("TikTok moved to 19:30")
+    answer = world(
+        "update_world_model", episode_ids=[episode],
+        ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "publish at 19:30"}}],
+    )
+    assert answer["applied"][0]["version"] == 2
+    now = world("get_world_element", id=element_id)["element"]
+    assert now["content"] == {**RULE, "then": "publish at 19:30"}
+    assert world("get_world_element", id=element_id, version=1)["element"]["content"]["then"] == "publish at 18:00"
+    assert [row["version"] for row in now["history"]] == [1, 2]
+    assert len(world.store.active_elements()) == 1
+
+
+def test_revise_can_restore_an_older_version(world: World) -> None:
+    world.rule()
+    episode = world.reviewed("change")
+    world("update_world_model", episode_ids=[episode],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
+    back = world.reviewed("undo it")
+    answer = world("update_world_model", episode_ids=[back],
+                   ops=[{"op": "revise", "key": "slot", "expected_version": 2, "restore_version": 1}])
+    assert answer["applied"][0]["version"] == 3
+    assert world("get_world_element", id="slot")["element"]["content"] == RULE
+
+
+def test_revise_needs_the_expected_version(world: World) -> None:
+    world.rule()
+    op = {"op": "revise", "key": "slot", "content": {"then": "x"}}
+    episode = world.reviewed("change")
+    assert world("update_world_model", ops=[op], episode_ids=[episode])["code"] == "invalid_schema"
+    answer = world("update_world_model", ops=[{**op, "expected_version": 7}], episode_ids=[episode])
+    assert answer["code"] == "version_conflict"
+    assert answer["conflicts"][0]["element"]["content"]["then"] == "publish at 18:00"
+
+
+def _revise_in_process(home: str, start: Any, value: str, results: Any) -> None:
+    world = World(Path(home), session=value)
+    episode = world.reviewed(f"make it {value}", source="human")
+    start.wait(30)
+    answer = world(
+        "update_world_model", episode_ids=[episode],
+        ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": value}}],
+    )
+    results.put((value, answer["status"], answer.get("code")))
+
+
+def test_two_processes_revising_one_element_lose_no_change(world: World) -> None:
+    """Separate processes do not share ScopeLocks; only the file lock and expected_version protect them."""
+    world.rule()
+    context = multiprocessing.get_context("spawn")
+    start, results = context.Event(), context.Queue()
+    workers = [
+        context.Process(target=_revise_in_process, args=(str(world.root.parent), start, value, results))
+        for value in ("09:00", "21:00")
+    ]
+    for worker in workers:
+        worker.start()
+    time.sleep(1.0)
+    start.set()
+    outcomes = sorted((results.get(timeout=60) for _ in workers), key=lambda item: item[1])
+    for worker in workers:
+        worker.join(30)
+
+    assert [(status, code) for _, status, code in outcomes] == [("error", "version_conflict"), ("ok", None)]
+    element = world("get_world_element", id="slot")["element"]
+    assert element["version"] == 2 and element["content"]["then"] == outcomes[1][0]
+
+
+def test_merge_retires_its_sources_and_keeps_their_evidence(world: World) -> None:
+    world.rule("slot-tt")
+    world.rule("slot-ig", when="publishing to Instagram", then="publish at 12:00")
+    episode = world.reviewed("one table of slots", source="agent")
+    answer = world(
+        "update_world_model", episode_ids=[episode],
+        ops=[{"op": "merge", "kind": "rule", "key": "slot", "sources": ["slot-tt", "slot-ig"],
+              "content": {**RULE, "when": "publishing", "then": "TikTok 18:00, Instagram 12:00"}}],
+    )
+    assert answer["applied"][0]["status"] == "hypothesis"  # new text; only a verdict on it can confirm it
+    assert [element["key"] for element in world.store.active_elements()] == ["slot"]
+    assert len(world("get_world_element", id="slot")["element"]["evidence"]) == 3
+    assert world("get_world_element", id="slot-tt")["element"]["status"] == "retired"
+
+
+def test_contradiction_by_a_person_hides_a_rule_but_the_agents_word_does_not(world: World) -> None:
+    world.rule()
+    own = world.reviewed("I doubt it", source="agent")
+    world("update_world_model", ops=[{"op": "contradict", "key": "slot"}], episode_ids=[own])
+    assert world("get_world_element", id="slot")["element"]["status"] == "confirmed"
+
+    judged = world.reviewed("this rule is wrong")
+    world("update_world_model", ops=[{"op": "contradict", "key": "slot"}], episode_ids=[judged])
+    element = world("get_world_element", id="slot")["element"]
+    assert element["status"] == "contradicted" and element["contradictions"] == 2
+    assert "publish at 18:00" not in world("start_task", goal="publish", full=True)["brief"]
+
+
+def test_a_retired_key_can_be_created_again_under_the_same_id(world: World) -> None:
+    first = world.rule()
+    episode = world.reviewed("not needed")
+    world("update_world_model", ops=[{"op": "retire", "key": "slot"}], episode_ids=[episode])
+    again = world.rule()
+    assert again["id"] == first["id"] and again["version"] == 2
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        {"op": "explode", "key": "slot"},
+        {"op": "create", "kind": "rule", "key": "Не ключ", "content": RULE},
+        {"op": "create", "kind": "idea", "key": "slot", "content": RULE},
+        {"op": "create", "kind": "rule", "key": "slot", "content": {**RULE, "extra": 1}},
+        {"op": "create", "kind": "rule", "key": "slot", "content": "text"},
+        {"op": "create", "kind": "rule", "key": "slot", "content": RULE, "status": "confirmed"},
+        {"op": "create", "kind": "map_node", "key": "n", "content": {**NODE, "node_type": "planet"}},
+        {"op": "create", "kind": "map_node", "key": "n", "content": {**NODE, "actions": [{"trigger": "x"}]}},
+        {"op": "create", "kind": "procedure", "key": "p", "content": {}},
+        "create",
+    ],
+)
+def test_malformed_operations_are_refused_with_a_hint(world: World, op: Any) -> None:
+    episode = world.reviewed("x")
+    answer = world("update_world_model", ops=[op], episode_ids=[episode])
+    assert answer["code"] == "invalid_schema" and answer["conflicts"][0]["hint"]
+    assert not world.store.exists()
+
+
+@pytest.mark.parametrize("tool", ["start_task", "finish_task", "record_observation", "update_world_model"])
+def test_a_credential_in_a_payload_is_refused_and_written_nowhere(world: World, tool: str) -> None:
+    token = "ghp_" + "a1B2" * 10
+    episode = world.reviewed("ok")
+    world("start_task", goal="next")
+    calls = {
+        "start_task": {"goal": f"use {token}"},
+        "finish_task": {"outcome": "failure", "outcome_source": "human", "feedback": f"use {token}"},
+        "record_observation": {"expected": "a", "actual": token},
+        "update_world_model": {"ops": [_create(then=f"send {token}")], "episode_ids": [episode]},
+    }
+    answer = world(tool, **calls[tool])
+    assert answer["code"] == "secret_in_payload" and token not in json.dumps(answer)
+    home = Path(world.env["TQMEMORY_HOME"])
+    assert not [path for path in home.rglob("*") if path.is_file() and token.encode() in path.read_bytes()]
+
+
+def test_a_failure_before_the_commit_point_leaves_the_previous_version(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.rule()
+    episode = world.reviewed("change")
+    before = world.store.index_path.read_bytes()
+
+    def _dies(self: WorldStore, elements: Any) -> None:
+        raise OSError("disk gone")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorldStore, "commit_index", _dies)
+        with pytest.raises(OSError, match="disk gone"):
+            world("update_world_model", episode_ids=[episode],
+                  ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
+
+    assert world.store.index_path.read_bytes() == before
+    assert world("get_world_element", id="slot")["element"]["content"]["then"] == "publish at 18:00"
+    answer = world("update_world_model", episode_ids=[episode],
+                   ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "y"}}])
+    assert answer["applied"][0]["version"] == 2
+
+
+def _write_forever(home: str, ready: Any) -> None:
+    world = World(Path(home), session="writer")
+    store = world.store
+    ready.set()
+    for number in range(100_000):
+        with store.lock():
+            batch = Batch(store)
+            batch.put_version("rule", "slot", {**RULE, "then": f"value {number}"}, [], op="revise", status="confirmed")
+            batch.commit()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL semantics")
+def test_a_killed_writer_never_corrupts_the_last_valid_version(world: World) -> None:
+    world.rule()
+    context = multiprocessing.get_context("spawn")
+    for round_number in range(3):
+        ready = context.Event()
+        writer = context.Process(target=_write_forever, args=(str(world.root.parent), ready))
+        writer.start()
+        assert ready.wait(30)
+        time.sleep(0.15 + 0.07 * round_number)
+        os.kill(writer.pid, signal.SIGKILL)
+        writer.join(10)
+
+        element = world("get_world_element", id="slot")["element"]  # also proves the lock was released
+        assert element["content"]["then"].startswith("value ")
+        assert element["version"] == element["history"][-1]["version"]
+
+
+def test_a_damaged_index_is_reported_not_overwritten(world: World) -> None:
+    world.rule()
+    episode = world.reviewed("x")
+    world.store.index_path.write_text("{broken", encoding="utf-8")
+    answer = world("update_world_model", ops=[_create("other")], episode_ids=[episode])
+    assert answer["code"] == "model_damaged" and "restore" in answer["hint"]
+    assert world.store.index_path.read_text(encoding="utf-8") == "{broken"
+    assert world("semantic_search", query="slot")["status"] == "ok"
+
+
+def test_every_status_transition_is_defined_for_every_status() -> None:
+    for kind, table in schema.TRANSITIONS.items():
+        assert schema.INITIAL_STATUS[kind] in table
+        for targets in table.values():
+            assert targets <= set(table)

@@ -276,6 +276,9 @@ def build_semantic_item_payload(item: Mapping[str, Any]) -> dict[str, Any]:
         payload["note_kind"] = item["note_kind"]
     if item.get("note_status"):
         payload["note_status"] = item["note_status"]
+    if item.get("element_kind"):
+        for name in ("element_kind", "element_status", "version", "last_confirmed_at"):
+            payload[name] = item[name]
     if item.get("tier"):
         payload["tier"] = item["tier"]
     if item.get("provenance"):

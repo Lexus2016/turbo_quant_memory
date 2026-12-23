@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -183,7 +183,7 @@ def _apply_project_index_sync_plan(
 
     try:
         if not bounded and index.count_rows(PROJECT_SCOPE) == 0:
-            if store.has_markdown_blocks() or store.list_notes(PROJECT_SCOPE):
+            if store.has_markdown_blocks() or store.list_notes(PROJECT_SCOPE) or store.list_world_elements():
                 _full_project_sync(store, index)
             return
 
@@ -205,6 +205,19 @@ def _sync_project_note_change(store: MemoryStore, note_id: str) -> None:
             index.sync_project()
             return
         index.sync_project_notes([note_id])
+        _repair_project_retrieval_if_needed(store, index)
+    except Exception as exc:
+        _rebuild_scope_index_after_error(index, PROJECT_SCOPE, exc)
+
+
+def _sync_world_change(store: MemoryStore, element_ids: Sequence[str]) -> None:
+    """Mirror changed world elements; the repair drops the rows of those that were retired."""
+    index = RetrievalIndex(store)
+    try:
+        if index.count_rows(PROJECT_SCOPE) == 0:
+            index.sync_project()
+            return
+        index.sync_project_world(element_ids)
         _repair_project_retrieval_if_needed(store, index)
     except Exception as exc:
         _rebuild_scope_index_after_error(index, PROJECT_SCOPE, exc)
@@ -320,7 +333,7 @@ def _repair_project_retrieval_if_needed(
     ones. Cheaper, and strictly more correct — it also catches the case where
     the count happens to match but the membership differs.
 
-    Notes are additionally compared by ``updated_at``: an on-disk edit to an
+    Notes and world elements are additionally compared by ``updated_at``: an on-disk edit to an
     existing note_id leaves the id set unchanged but the mirror row stale
     (embedded from the pre-edit text). Blocks skip this — markdown content
     changes are already caught by the checksum-based staleness path.
@@ -333,7 +346,8 @@ def _repair_project_retrieval_if_needed(
     notes = store.list_notes(PROJECT_SCOPE)
     expected_note_ids = {str(note["note_id"]) for note in notes}
     expected_block_ids = set(store.list_markdown_block_ids())
-    expected_ids = expected_note_ids | expected_block_ids
+    world_updated = {str(element["id"]): str(element["updated_at"]) for element in store.list_world_elements()}
+    expected_ids = expected_note_ids | expected_block_ids | set(world_updated)
     mirror_updated = index.existing_item_updated_at(PROJECT_SCOPE)
     existing_ids = set(mirror_updated)
     changed_notes = {
@@ -342,23 +356,29 @@ def _repair_project_retrieval_if_needed(
         if str(note["note_id"]) in existing_ids
         and str(note.get("updated_at") or "") != mirror_updated[str(note["note_id"])]
     }
-    if existing_ids == expected_ids and not changed_notes:
+    missing_world = sorted(
+        element_id for element_id, updated_at in world_updated.items() if mirror_updated.get(element_id) != updated_at
+    )
+    if existing_ids == expected_ids and not changed_notes and not missing_world:
         return 0
 
     stale_ids = existing_ids - expected_ids
     missing_notes = sorted((expected_note_ids - existing_ids) | changed_notes)
     missing_blocks = sorted(expected_block_ids - existing_ids - skip_block_ids)
-    if not (stale_ids or missing_notes or missing_blocks):
+    if not (stale_ids or missing_notes or missing_blocks or missing_world):
         return 0
     print(
         f"[tqmemory] project retrieval drift (have {len(existing_ids)}, expected "
         f"{len(expected_ids)}); reconciling by id "
-        f"+{len(missing_notes) + len(missing_blocks)}/-{len(stale_ids)}"
+        f"+{len(missing_notes) + len(missing_blocks) + len(missing_world)}/-{len(stale_ids)}"
         + (f" (~{len(changed_notes)} edited)" if changed_notes else ""),
         file=sys.stderr,
     )
     if stale_ids:
         index.delete_items(PROJECT_SCOPE, sorted(stale_ids))
+    if missing_world:
+        # Few and small, and a brief depends on them: always mirrored, outside the item budget.
+        index.sync_project_world(missing_world)
     pending = len(missing_notes) + len(missing_blocks)
     if max_items is not None:
         missing_notes = missing_notes[:max_items]
@@ -401,7 +421,9 @@ def _repair_global_retrieval_if_needed(store: MemoryStore, index: RetrievalIndex
 
 
 def _project_retrieval_requires_rebuild(store: MemoryStore) -> bool:
-    has_project_content = store.has_markdown_blocks() or bool(store.list_notes(PROJECT_SCOPE))
+    has_project_content = (
+        store.has_markdown_blocks() or bool(store.list_notes(PROJECT_SCOPE)) or bool(store.list_world_elements())
+    )
     if not has_project_content:
         return False
     manifest = store.read_project_retrieval_manifest()

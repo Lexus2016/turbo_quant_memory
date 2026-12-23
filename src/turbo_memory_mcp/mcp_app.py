@@ -17,6 +17,7 @@ from .contracts import (
     SERVER_ID,
 )
 from .dispatcher import Dispatcher
+from .mcp_world import WORLD_INSTRUCTIONS, WorldSession, register_world_tools
 from .tools.workspace import (
     WORKSPACE_DISABLED_REASON,
     _describe_workspace,
@@ -50,10 +51,23 @@ def _text_digest(digest: Mapping[str, Any]) -> str:
     return "\n\n" + "\n".join([*lines, _TEXT_DIGEST_MORE])
 
 
-def build_server(dispatcher: Dispatcher, workspace: WorkspaceRuntime | None = None) -> MCPServer:
-    mcp = MCPServer(
+class _CatalogServer(MCPServer):
+    """An MCP server that reports when a client asks for the tool list, the first thing every client does."""
+
+    on_catalog: Callable[[], None] | None = None
+
+    async def list_tools(self) -> Any:
+        if self.on_catalog is not None:
+            self.on_catalog()
+        return await super().list_tools()
+
+
+def build_server(
+    dispatcher: Dispatcher, workspace: WorkspaceRuntime | None = None, world: WorldSession | None = None
+) -> MCPServer:
+    mcp = _CatalogServer(
         SERVER_ID,
-        instructions=(
+        instructions=(WORLD_INSTRUCTIONS if world is not None else "") + (
             "Use remember_note(..., kind=..., scope=\"project\") to store typed project notes, "
             "promote reusable knowledge into global scope, deprecate stale notes without deleting "
             "history, retrieve compact "
@@ -69,16 +83,18 @@ def build_server(dispatcher: Dispatcher, workspace: WorkspaceRuntime | None = No
         log_level="ERROR",
     )
 
+    def _client_info() -> tuple[str | None, str | None]:
+        try:
+            client = mcp.get_context().request_context.session.client_params.clientInfo
+            return client.name, client.version
+        except (LookupError, AttributeError, ValueError):
+            return None, None
+
     def _begin_workspace_call() -> None:
         """Record the caller's client name once and refresh this session's activity. Raises on failure."""
         if workspace is None:
             return
-        try:
-            client = mcp.get_context().request_context.session.client_params.clientInfo
-            name, version = client.name, client.version
-        except (LookupError, AttributeError):
-            name, version = None, None
-        workspace.note_client(name, version)
+        workspace.note_client(*_client_info())
         workspace.touch()
 
     def _decorate(result: Any) -> Any:
@@ -117,6 +133,9 @@ def build_server(dispatcher: Dispatcher, workspace: WorkspaceRuntime | None = No
             payload["_selected_project_id"] = selected_project_id
             if tool not in {"health", "list_scopes"}:
                 payload["_required_project_id"] = selected_project_id
+        if world is not None:
+            world.client = world.client or _client_info()[0]
+            world.tag(payload)
         return _decorate(dispatcher(tool, payload))
 
     def _with_workspace_block(result: Any) -> Any:
@@ -145,6 +164,26 @@ def build_server(dispatcher: Dispatcher, workspace: WorkspaceRuntime | None = No
             return {"status": "error", "reason": str(exc)}
         except Exception as exc:
             return {"status": "degraded", "reason": str(exc) or type(exc).__name__}
+
+    if world is not None:
+        def _world_call(tool: str, kwargs: Mapping[str, Any]) -> Any:
+            try:
+                return _memory_call(tool, kwargs)
+            except ValueError as exc:
+                if str(exc) != f"Unknown tool: {tool}":
+                    raise
+                return {
+                    "status": "error", "code": "server_outdated",
+                    "message": "the shared tqmemory process is older than this client and has no world model",
+                    "hint": "Restart every MCP client that uses tqmemory, then retry.",
+                }
+
+        def _report_session() -> None:
+            world.client = world.client or _client_info()[0]
+            world.register(dispatcher)
+
+        mcp.on_catalog = _report_session
+        register_world_tools(mcp, _world_call)
 
     @mcp.tool()
     def health() -> dict[str, Any]:

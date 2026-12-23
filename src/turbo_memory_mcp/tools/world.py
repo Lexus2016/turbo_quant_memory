@@ -1,0 +1,570 @@
+"""World-model tools: tasks, observations, consolidation, elements and metrics.
+
+A refused request returns ``status: error`` with ``code``, ``message`` and
+``hint`` instead of raising, so the agent can correct it in the next call.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from ..dispatch_common import _sync_with_warning, build_runtime_context
+from ..index_sync import _sync_world_change
+from ..world.brief import RUN_COMMAND
+from ..world.episodes import (
+    GOAL_EXPLICIT,
+    GOAL_FROM_PROMPT,
+    apply_observations,
+    close_session_episodes,
+    finish,
+    has_mismatch,
+    is_trusted,
+    mark_used,
+    observe,
+    open_episode,
+    sweep_idle,
+)
+from ..world.learning import (
+    attach,
+    compose_brief,
+    due_block,
+    mark_learned,
+    pending_episodes,
+    purge_is_due,
+    render_block,
+    repeated_work,
+)
+from ..world.lint import is_stale
+from ..world.ops import Batch
+from ..world.schema import (
+    CONTRADICTED,
+    DEFAULT_BUDGET_TOKENS,
+    DEGRADED,
+    KIND_PROCEDURE,
+    MAX_BUDGET_TOKENS,
+    MAX_LIST_ITEMS,
+    MIN_BUDGET_TOKENS,
+    OUTCOME_SUCCESS,
+    RETIRED,
+    UNCONFIRMED_STALE_DAYS,
+    WorldError,
+    invalid,
+    text_field,
+)
+from ..world.secret_guard import ensure_no_secrets
+from ..world.store import WorldStore, enqueue, now, stamp
+
+_NO_SESSION = {"session": "direct", "client": None, "learning": True}
+FORMATS = ("json", "hook")
+_SIMILAR_SCORE = 0.82
+_MAX_GOAL_CHARS = 2000
+
+
+def _answer(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return {"status": "ok", **action()}
+    except WorldError as exc:
+        return {"status": "error", **exc.payload()}
+
+
+def _world(cwd: Any, environ: Any) -> WorldStore:
+    _, memory = build_runtime_context(cwd=cwd, environ=environ)
+    return WorldStore(memory)
+
+
+def _context(kwargs: Mapping[str, Any]) -> Mapping[str, Any]:
+    return kwargs.get("_world") or _NO_SESSION
+
+
+def _format(value: Any) -> str:
+    chosen = str(value or "json").strip().lower()
+    if chosen not in FORMATS:
+        raise invalid(f"format must be one of: {', '.join(FORMATS)}")
+    return chosen
+
+
+def _limit(value: Any, name: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise invalid(f"{name} must be a whole number")
+    return max(low, min(value, high))
+
+
+def _hook_output(event: str, text: str) -> dict[str, Any]:
+    """What a Claude Code mcp_tool hook must return; empty when there is nothing to say."""
+
+    if not text:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+
+def start_task_impl(
+    goal: str, *, task_type: str = "", budget_tokens: int = DEFAULT_BUDGET_TOKENS, full: bool = False,
+    format: str = "json", context: Mapping[str, Any] = _NO_SESSION,
+    cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Open an episode (or name the one the first call opened) and return its brief."""
+
+    world = _world(cwd, environ)
+    hook = str(format or "").strip().lower() == "hook"
+
+    def action() -> dict[str, Any]:
+        _format(format)
+        # A prompt taken by a hook may be long or empty; an agent's own goal must be a short sentence.
+        text = " ".join(str(goal or "").split())[:_MAX_GOAL_CHARS] if hook else text_field(goal, "goal")
+        kind = text_field(task_type, "task_type", required=False).lower()
+        budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
+        ensure_no_secrets([text, kind])
+        with world.lock():
+            if purge_is_due(world):
+                world.purge_expired()
+            session = world.read_session(str(context["session"]))
+            session["client"] = context.get("client") or session["client"]
+            queue = world.read_queue()
+            sweep_idle(world, queue)
+            current = session["open_episode"]
+            episode = world.read_episode(current) if current in queue["open"] else None
+            if hook and episode is not None:
+                # A follow-up prompt continues the task; it does not start another one.
+                queue["open"][episode["id"]] = stamp()
+            elif episode is not None and episode["goal_source"] != GOAL_EXPLICIT:
+                episode.update(goal=text, task_type=kind, goal_source=GOAL_EXPLICIT, last_activity_at=stamp())
+                enqueue(queue, episode)
+            else:
+                episode = open_episode(
+                    world, queue, goal=text, task_type=kind,
+                    goal_source=GOAL_FROM_PROMPT if hook else GOAL_EXPLICIT, session=session,
+                )
+            brief, facts = compose_brief(
+                world, queue, session, goal=text, task_type=kind, budget_tokens=budget, full=bool(full),
+            )
+            world.write_episode(episode)
+            world.write_queue(queue)
+            world.write_session(session)
+        return {"episode_id": episode["id"], "brief": brief, "facts": facts}
+
+    result = _answer(action)
+    if not hook:
+        result.pop("facts", None)
+        return result
+    if result["status"] != "ok" or not result["facts"]:
+        return {}  # a hook must never disturb the prompt it rides on
+    return _hook_output("UserPromptSubmit", f"[tqmemory episode {result['episode_id']}]\n{result['brief']}")
+
+
+def _current_episode(world: WorldStore, queue: Mapping[str, Any], session: Mapping[str, Any], given: Any) -> str:
+    if given:
+        return str(given).strip()
+    current = session["open_episode"]
+    if current in queue["open"]:
+        return str(current)
+    raise invalid("this session has no open episode", "Pass episode_id, or call start_task first.")
+
+
+def record_observation_impl(
+    expected: str, actual: str, *, episode_id: str | None = None, element_id: str | None = None,
+    context: Mapping[str, Any] = _NO_SESSION, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        ensure_no_secrets([expected, actual])
+        with world.lock():
+            queue = world.read_queue()
+            session = world.read_session(str(context["session"]))
+            target = _current_episode(world, queue, session, episode_id)
+            seen = observe(world, queue, target, element_id=element_id, expected=expected, actual=actual)
+            world.write_queue(queue)
+        return {
+            "episode_id": target, "result": "match" if seen["match"] else "mismatch", "element_id": seen["element_id"],
+        }
+
+    return _answer(action)
+
+
+def finish_task_impl(
+    outcome: str, outcome_source: str, *, episode_id: str | None = None, feedback: str | None = None,
+    usage: Mapping[str, Any] | None = None, steps: Sequence[str] | None = None,
+    context: Mapping[str, Any] = _NO_SESSION, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Close an episode with a verdict, count its observations and say whether learning is due."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        ensure_no_secrets([feedback, usage, steps])
+        with world.lock():
+            session = world.read_session(str(context["session"]))
+            queue = world.read_queue()
+            episode = finish(
+                world, queue, _current_episode(world, queue, session, episode_id), outcome=outcome,
+                outcome_source=outcome_source, feedback=feedback, usage=usage, steps=steps,
+            )
+            changes = apply_observations(world, episode)
+            world.write_queue(queue)
+        if changes:
+            _sync_with_warning(lambda: _sync_world_change(world.memory, [change["id"] for change in changes]))
+        answer: dict[str, Any] = {
+            "episode_id": episode["id"], "outcome": episode["outcome"], "outcome_source": episode["outcome_source"],
+            "learning_state": episode["learning"], "learning_waiting": len(queue["pending"]),
+        }
+        if has_mismatch(episode):
+            answer["mismatches"] = sum(1 for item in episode["observations"] if not item["match"])
+        if changes:
+            answer["status_changes"] = changes
+        return answer
+
+    return _answer(action)
+
+
+def consolidation_queue_impl(
+    *, limit: int = 3, format: str = "json", context: Mapping[str, Any] = _NO_SESSION,
+    cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Tasks awaiting consolidation with the elements they touched. ``format='hook'`` asks once per episode at Stop."""
+
+    world = _world(cwd, environ)
+    if str(format or "").strip().lower() == "hook":
+        return _hook_output("Stop", _stop_request(world, context))
+
+    def action() -> dict[str, Any]:
+        _format(format)
+        count = _limit(limit, "limit", 1, MAX_LIST_ITEMS)
+        with world.lock():
+            queue = world.read_queue()
+            if sweep_idle(world, queue):
+                world.write_queue(queue)
+        elements = world.read_index()
+        items = []
+        for episode in pending_episodes(world, queue)[:count]:
+            related = [
+                {"id": element_id, "key": elements[element_id]["key"], "version": elements[element_id]["version"],
+                 "status": elements[element_id]["status"]}
+                for element_id in episode["used_elements"] if element_id in elements
+            ]
+            items.append(
+                {name: episode[name] for name in
+                 ("id", "goal", "task_type", "outcome", "outcome_source", "feedback", "observations", "steps", "learning")}
+                | {"elements": related}
+            )
+        answer: dict[str, Any] = {"waiting": len(queue["pending"]), "episodes": items}
+        candidates = repeated_work(world)
+        if candidates:
+            answer["procedure_candidates"] = candidates
+        return answer
+
+    return _answer(action)
+
+
+def _stop_request(world: WorldStore, context: Mapping[str, Any]) -> str:
+    """The end-of-work reminder. Each waiting episode is asked about once; then it waits for the next session."""
+
+    if not context.get("learning", True):
+        return ""
+    with world.lock():
+        queue = world.read_queue()
+        block = due_block(world, queue)
+        if block is None:
+            return ""
+        session = world.read_session(str(context["session"]))
+        asked = set(session["stop_asked"])
+        if asked.issuperset(queue["pending"]):
+            return ""
+        session["stop_asked"] = sorted(asked | set(queue["pending"]))[-200:]
+        session["due_at_call"] = session["calls"]
+        world.write_session(session)
+    return render_block({"learning_due": block})
+
+
+def update_world_model_impl(
+    ops: Sequence[Mapping[str, Any]], *, episode_ids: Sequence[str] | None = None,
+    context: Mapping[str, Any] = _NO_SESSION, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Apply a batch completely or not at all; on refusal every problem is listed and nothing is written."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        if isinstance(ops, (str, Mapping)) or not isinstance(ops, Sequence):
+            raise invalid("ops must be a list of operations")
+        if len(ops) > MAX_LIST_ITEMS:
+            raise invalid(f"a batch holds at most {MAX_LIST_ITEMS} operations")
+        cited = [str(item).strip() for item in ([episode_ids] if isinstance(episode_ids, str) else episode_ids or [])]
+        ensure_no_secrets(list(ops))
+        with world.lock():
+            for episode_id in cited:
+                world.read_episode(episode_id)
+            batch = Batch(world)
+            problems = []
+            for position, op in enumerate(ops):
+                try:
+                    if not isinstance(op, Mapping):
+                        raise invalid("each operation must be an object")
+                    batch.apply(op, cited)
+                except WorldError as exc:
+                    problems.append({"op": position, **exc.payload()})
+            if problems:
+                first = problems[0]
+                raise WorldError(
+                    first["code"], f"nothing was applied: {len(problems)} of {len(ops)} operations were refused",
+                    "Fix the listed operations and send the whole batch again.", conflicts=problems,
+                )
+            if batch.applied:
+                batch.commit()
+            queue = world.read_queue()
+            learned = mark_learned(world, queue, cited)
+            world.write_queue(queue)
+            session = world.read_session(str(context["session"]))
+            session["learned"] = int(session["learned"]) + learned
+            # The author knows what it just wrote; the next brief need not repeat it.
+            for item in batch.applied:
+                session["given"][item["id"]] = f"{item['version']}:{item['status']}"
+            world.write_session(session)
+        changed = list(dict.fromkeys([*(item["id"] for item in batch.applied), *batch.drafted, *batch.retired()]))
+        answer: dict[str, Any] = {
+            "applied": batch.applied, "episodes_learned": learned, "learning_waiting": len(queue["pending"]),
+        }
+        if changed:
+            warning = _sync_with_warning(lambda: _sync_world_change(world.memory, changed))
+            if warning is not None:
+                answer["warning"] = warning
+            similar = _similar_elements(world, [item["id"] for item in batch.applied if item["op"] == "create"])
+            if similar:
+                answer["similar"] = similar
+        if batch.drafted:
+            answer["procedures_to_retest"] = [
+                {"id": element_id, "key": batch.elements[element_id]["key"]} for element_id in batch.drafted
+            ]
+        return answer
+
+    return _answer(action)
+
+
+def _similar_elements(world: WorldStore, created: Sequence[str]) -> list[dict[str, Any]]:
+    """Existing elements close to the new ones: candidates for a merge. Advice only, so a failure is silent."""
+
+    from ..retrieval_index import RetrievalIndex
+    from ..store import PROJECT_SCOPE, WORLD_SOURCE_KIND
+
+    if not created:
+        return []
+    try:
+        index = RetrievalIndex(world.memory)
+        elements = world.read_index()
+        hints = []
+        for element_id in created:
+            element = world.element(element_id, elements[element_id])
+            for near in index.find_similar(_plain(element), PROJECT_SCOPE, limit=6, exclude_item_id=element_id):
+                if (
+                    near["source_kind"] == WORLD_SOURCE_KIND and near["note_kind"] == element["kind"]
+                    and near["score"] >= _SIMILAR_SCORE and near["item_id"] not in created
+                ):
+                    hints.append({"new": element["key"], "existing": near["item_id"], "title": near["title"],
+                                  "score": near["score"], "hint": "If they say the same, merge them."})
+        return hints
+    except Exception:
+        return []
+
+
+def _plain(element: Mapping[str, Any]) -> str:
+    from ..world.mirror import search_text
+
+    return search_text(element)
+
+
+def get_world_element_impl(
+    id: str, *, version: int | None = None, context: Mapping[str, Any] = _NO_SESSION,
+    cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        elements = world.read_index()
+        element_id = world.resolve(elements, text_field(id, "id"))
+        entry = elements[element_id]
+        wanted = None if version is None else _limit(version, "version", 1, 1_000_000)
+        element = {**world.element(element_id, entry, wanted), "history": entry["history"]}
+        if entry["kind"] == KIND_PROCEDURE:
+            shown = int(element["version"])
+            element["code"] = world.read_code(element_id, shown).decode("utf-8")
+            element["tests"] = world.read_tests(element_id, shown).decode("utf-8")
+            element["run"] = f"{RUN_COMMAND} {entry['key']} --input input.json"
+        current = world.read_session(str(context["session"]))["open_episode"]
+        with world.lock():
+            queue = world.read_queue()
+            if current in queue["open"]:
+                episode = world.read_episode(current)
+                mark_used(episode, element_id)
+                world.write_episode(episode)
+        return {"element": element}
+
+    return _answer(action)
+
+
+def world_model_status_impl(
+    *, task_type: str | None = None, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Counts, success and token averages, and the elements that need attention."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        wanted = text_field(task_type, "task_type", required=False).lower()
+        elements = {
+            element_id: entry for element_id, entry in world.read_index().items()
+            if not wanted or wanted in entry["task_types"]
+        }
+        episodes = [item for item in world.list_episodes() if not wanted or item["task_type"] == wanted]
+        judged = [item for item in episodes if is_trusted(item) and item["outcome"] != "unknown"]
+        observations = [seen for item in episodes for seen in item["observations"]]
+        cutoff = now() - timedelta(days=UNCONFIRMED_STALE_DAYS)
+
+        def brief_of(items: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+            return [{"id": element_id, "title": entry["title"], "status": entry["status"]}
+                    for element_id, entry in items.items()][:MAX_LIST_ITEMS]
+
+        by_kind: dict[str, dict[str, int]] = {}
+        for entry in elements.values():
+            row = by_kind.setdefault(entry["kind"], {})
+            row[entry["status"]] = row.get(entry["status"], 0) + 1
+        sessions: dict[str, dict[str, int]] = {}
+        for session in world.list_sessions():
+            row = sessions.setdefault(str(session["client"] or "unknown"), {"total": 0, "with_task": 0, "with_learning": 0})
+            row["total"] += 1
+            row["with_task"] += int(session["episodes"]) > 0
+            row["with_learning"] += int(session["learned"]) > 0
+        return {
+            "elements": by_kind,
+            "episodes": {
+                "total": len(episodes),
+                "outcomes": dict(Counter(str(item["outcome"] or "open") for item in episodes)),
+                "judged_by_human_or_check": len(judged),
+                "success_rate": _share(sum(item["outcome"] == OUTCOME_SUCCESS for item in judged), len(judged)),
+                "average_usage": _average_usage(episodes),
+            },
+            "observations": {
+                "total": len(observations),
+                "mismatch_rate": _share(sum(not seen["match"] for seen in observations), len(observations)),
+            },
+            "learning_waiting": len(world.read_queue()["pending"]),
+            "contradicted": brief_of({key: e for key, e in elements.items() if e["status"] == CONTRADICTED}),
+            "degraded": brief_of({key: e for key, e in elements.items() if e["status"] == DEGRADED}),
+            "stale": brief_of({key: e for key, e in elements.items() if e["status"] not in {RETIRED, CONTRADICTED} and e["kind"] != KIND_PROCEDURE and is_stale(e, cutoff)}),
+            "sessions_by_client": sessions,
+        }
+
+    return _answer(action)
+
+
+def _share(part: int, whole: int) -> float | None:
+    return round(part / whole, 3) if whole else None
+
+
+def _average_usage(episodes: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    totals: dict[str, list[int]] = {}
+    for episode in episodes:
+        for name, amount in episode["usage"].items():
+            totals.setdefault(name, []).append(int(amount))
+    return {name: round(sum(values) / len(values), 1) for name, values in totals.items()}
+
+
+def end_session_impl(
+    *, context: Mapping[str, Any], cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Close what a finished client session left open. Called by the server at exit; not an MCP tool."""
+
+    world = _world(cwd, environ)
+    if not world.manifest_path.exists():
+        return {"status": "ok", "closed": 0}
+    with world.lock():
+        queue = world.read_queue()
+        closed = close_session_episodes(world, queue, str(context["session"]))
+        world.write_queue(queue)
+        if world.session_path(str(context["session"])).exists():
+            session = world.read_session(str(context["session"]))
+            session["ended_at"] = stamp()
+            world.write_session(session)
+    return {"status": "ok", "closed": closed}
+
+
+def register_session_impl(
+    *, context: Mapping[str, Any], cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Record that a client connected, so sessions that never use memory can be counted. Not an MCP tool."""
+
+    world = _world(cwd, environ)
+    if not world.manifest_path.exists():
+        # Connecting must not create storage for a project that never used the model.
+        return {"status": "ok", "registered": False}
+    with world.lock():
+        session = world.read_session(str(context["session"]))
+        session["client"] = context.get("client") or session["client"]
+        world.write_session(session)
+    return {"status": "ok", "registered": True}
+
+
+def attach_learning(
+    tool: str, kwargs: Mapping[str, Any], result: Any, context: Mapping[str, Any], *, cwd: Any, environ: Any
+) -> Any:
+    """The dispatcher's hook: put the ``learning`` block on a memory result of a client with the world model."""
+
+    if not context.get("learning", True):
+        return result
+    return attach(_world(cwd, environ), tool, kwargs, result, context)
+
+
+def _tool_start_task(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return start_task_impl(
+        kwargs["goal"], task_type=kwargs.get("task_type", ""),
+        budget_tokens=kwargs.get("budget_tokens", DEFAULT_BUDGET_TOKENS), full=kwargs.get("full", False),
+        format=kwargs.get("format", "json"), context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_record_observation(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return record_observation_impl(
+        kwargs["expected"], kwargs["actual"], episode_id=kwargs.get("episode_id"),
+        element_id=kwargs.get("element_id"), context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_finish_task(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return finish_task_impl(
+        kwargs["outcome"], kwargs["outcome_source"], episode_id=kwargs.get("episode_id"),
+        feedback=kwargs.get("feedback"), usage=kwargs.get("usage"), steps=kwargs.get("steps"),
+        context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_consolidation_queue(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return consolidation_queue_impl(
+        limit=kwargs.get("limit", 3), format=kwargs.get("format", "json"), context=_context(kwargs),
+        cwd=cwd, environ=environ,
+    )
+
+
+def _tool_update_world_model(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return update_world_model_impl(
+        kwargs["ops"], episode_ids=kwargs.get("episode_ids"), context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_get_world_element(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return get_world_element_impl(
+        kwargs["id"], version=kwargs.get("version"), context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_world_model_status(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return world_model_status_impl(task_type=kwargs.get("task_type"), cwd=cwd, environ=environ)
+
+
+def _tool_world_session_start(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return register_session_impl(context=_context(kwargs), cwd=cwd, environ=environ)
+
+
+def _tool_world_session_end(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return end_session_impl(context=_context(kwargs), cwd=cwd, environ=environ)

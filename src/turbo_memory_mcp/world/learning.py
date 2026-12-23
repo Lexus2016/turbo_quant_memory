@@ -1,0 +1,312 @@
+"""The learning loop as the client sees it: the ``learning`` block that rides on tool results."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .brief import build_brief, rank, unlearned_failures
+from .episodes import GOAL_FROM_CALL, open_episode, sweep_idle
+from .schema import (
+    DEFAULT_BUDGET_TOKENS,
+    KIND_PROCEDURE,
+    LEARN_ROUTINE,
+    LEARN_URGENT,
+    LEARNING_BATCH,
+    LEARNING_MAX_EPISODES,
+    LEARNING_MAX_TOKENS,
+    LEARNING_MIN_CALL_GAP,
+    OUTCOME_SUCCESS,
+    REPEATS_FOR_PROCEDURE,
+    RETIRED,
+    estimate_tokens,
+)
+from .store import WorldStore, enqueue, now, parse_stamp, stamp
+
+# Memory calls that belong to a task. Status, catalog and vault calls do not open one.
+TASK_TOOLS = frozenset(
+    {"semantic_search", "hydrate", "recent_context", "remember_note", "get_related_entities", "link_entities"}
+)
+# World-model calls that may carry a reminder but never open an episode by themselves.
+WORLD_TOOLS = frozenset(
+    {"start_task", "record_observation", "finish_task", "get_world_element", "save_procedure", "world_model_status"}
+)
+_ASK = (
+    "Consolidate these finished tasks with ONE update_world_model(ops, episode_ids) call, before your final answer or "
+    "between tasks. Save only what will hold next time. Prefer revise or merge; create only when nothing covers it. "
+    "If nothing is worth keeping, pass ops=[]."
+)
+_NUMBER_RE = re.compile(r"\d+")
+_QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
+
+
+def _clip(text: str, limit: int) -> str:
+    line = " ".join(str(text).split())
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def pending_episodes(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Episodes awaiting consolidation: urgent ones first, each group oldest first."""
+
+    ordered = sorted(
+        queue["pending"].items(), key=lambda item: (item[1]["state"] != LEARN_URGENT, str(item[1]["closed_at"]))
+    )
+    episodes = []
+    for episode_id, _ in ordered:
+        try:
+            episodes.append(world.read_episode(episode_id))
+        except ValueError:
+            continue
+    return episodes
+
+
+def is_due(queue: Mapping[str, Mapping[str, Any]]) -> bool:
+    states = [entry["state"] for entry in queue["pending"].values()]
+    return LEARN_URGENT in states or states.count(LEARN_ROUTINE) >= LEARNING_BATCH
+
+
+def due_block(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The ``learning_due`` payload: a few episodes and what to do with them, within its token limit."""
+
+    if not is_due(queue):
+        return None
+    episodes = pending_episodes(world, queue)[:LEARNING_MAX_EPISODES]
+    if not episodes:
+        return None
+    suggestions = repeated_work(world)
+    for text_limit in (600, 300, 150, 80):
+        block: dict[str, Any] = {
+            "ask": _ASK,
+            "episodes": [_episode_card(episode, text_limit) for episode in episodes],
+            "waiting": len(queue["pending"]),
+        }
+        if suggestions:
+            block["procedure_candidates"] = suggestions[:1]
+        if estimate_tokens(str(block)) <= LEARNING_MAX_TOKENS:
+            return block
+    block.pop("procedure_candidates", None)
+    while len(block["episodes"]) > 1 and estimate_tokens(str(block)) > LEARNING_MAX_TOKENS:
+        block["episodes"].pop()
+    return block
+
+
+def _episode_card(episode: Mapping[str, Any], text_limit: int) -> dict[str, Any]:
+    card: dict[str, Any] = {
+        "episode_id": episode["id"], "goal": _clip(episode["goal"], min(text_limit, 160)),
+        "outcome": episode["outcome"], "source": episode["outcome_source"],
+    }
+    if episode["feedback"]:
+        card["feedback"] = _clip(episode["feedback"], text_limit)
+    mismatches = [
+        f"{item['element_id'] or 'no element'}: expected {_clip(item['expected'], text_limit // 2)}, "
+        f"got {_clip(item['actual'], text_limit // 2)}"
+        for item in episode["observations"] if not item["match"]
+    ]
+    if mismatches:
+        card["mismatches"] = mismatches[:3]
+    return card
+
+
+def _step_signature(steps: Sequence[str]) -> tuple[str, ...]:
+    """Steps with their data removed, so the same work on another item gives the same signature."""
+
+    return tuple(_NUMBER_RE.sub("#", _QUOTED_RE.sub("*", " ".join(step.casefold().split()))) for step in steps)
+
+
+def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
+    """Step sequences that succeeded REPEATS_FOR_PROCEDURE times and have no procedure of that task type yet."""
+
+    counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
+    latest: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    for episode in world.list_episodes():
+        if episode["outcome"] != OUTCOME_SUCCESS or not episode["steps"]:
+            continue
+        signature = (episode["task_type"], _step_signature(episode["steps"]))
+        counts[signature] += 1
+        latest[signature] = episode
+    covered = {
+        task_type for entry in world.read_index().values()
+        if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED for task_type in entry["task_types"]
+    }
+    return [
+        {
+            "task_type": signature[0], "times": times,
+            "steps": [_clip(step, 160) for step in latest[signature]["steps"][:12]],
+            "hint": "This sequence keeps succeeding. Turn it into a procedure with save_procedure.",
+        }
+        for signature, times in counts.most_common()
+        if times >= REPEATS_FOR_PROCEDURE and signature[0] not in covered
+    ]
+
+
+def relevance_scores(world: WorldStore, goal: str) -> dict[str, float]:
+    """Similarity of each indexed element to the goal. Empty when the index is not ready: ranking then uses words."""
+
+    from ..retrieval_index import RetrievalIndex
+    from ..store import PROJECT_SCOPE, WORLD_SOURCE_KIND
+
+    if not goal.strip():
+        return {}
+    try:
+        rows = RetrievalIndex(world.memory).search(goal, PROJECT_SCOPE, limit=200, source_kinds=(WORLD_SOURCE_KIND,))
+    except Exception:
+        return {}
+    return {
+        str(row["item_id"]): max(0.0, 1.0 - float(row.get("_distance", 1.0)))
+        for row in rows if row.get("source_kind") == WORLD_SOURCE_KIND
+    }
+
+
+def compose_brief(
+    world: WorldStore, queue: Mapping[str, Mapping[str, Any]], session: dict[str, Any], *,
+    goal: str, task_type: str, budget_tokens: int, full: bool,
+) -> tuple[str, int]:
+    """The brief for a task, leaving out what this session already has. Records what was given in ``session``.
+
+    Returns the text and how many new facts it holds.
+    """
+
+    elements = world.active_elements()
+    ranked, unrelated = rank(elements, relevance_scores(world, goal) if elements else {}, goal=goal, task_type=task_type)
+    given: dict[str, str] = {} if full else dict(session["given"])
+    fresh = [element for element in ranked if given.get(element["id"]) != _state_mark(element)]
+    failures = [episode for episode in unlearned_failures(world, queue) if full or episode["id"] not in given]
+    text, shown = build_brief(
+        fresh, failures, budget_tokens=budget_tokens, already_given=len(ranked) - len(fresh), unrelated=unrelated,
+    )
+    marks = {element["id"]: _state_mark(element) for element in fresh}
+    given.update({element_id: marks[element_id] for element_id in shown})
+    given.update({episode["id"]: "seen" for episode in failures if episode["session_id"] == session["id"]})
+    session["given"] = given
+    return text, len(shown) + len(failures)
+
+
+def _state_mark(element: Mapping[str, Any]) -> str:
+    return f"{element['version']}:{element['status']}"
+
+
+def attach(
+    world: WorldStore, tool: str, kwargs: Mapping[str, Any], result: Any, context: Mapping[str, Any]
+) -> Any:
+    """Add the ``learning`` block to one tool result, opening an episode on the first call of a task.
+
+    ``context`` identifies the client session. Text results get trailing lines.
+    A hook payload is left alone: its shape belongs to the client.
+    """
+
+    if tool not in TASK_TOOLS and tool not in WORLD_TOOLS:
+        return result
+    if not isinstance(result, (dict, str)) or (isinstance(result, dict) and "hookSpecificOutput" in result):
+        return result
+    block: dict[str, Any] = {}
+    with world.lock():
+        session = begin_call(world, context)
+        queue = world.read_queue()
+        changed = sweep_idle(world, queue) > 0
+        if tool in TASK_TOOLS:
+            episode_id = session["open_episode"]
+            if episode_id in queue["open"]:
+                queue["open"][episode_id] = stamp()
+            else:
+                goal = _clip(kwargs.get("query") or kwargs.get("title") or "", 600)
+                episode = open_episode(
+                    world, queue, goal=goal, task_type="", goal_source=GOAL_FROM_CALL, session=session,
+                )
+                text, facts = compose_brief(
+                    world, queue, session, goal=goal, task_type="", budget_tokens=DEFAULT_BUDGET_TOKENS, full=False,
+                )
+                if facts:
+                    block.update(episode_id=episode["id"], brief=text)
+            changed = True
+        if reminder_allowed(session):
+            due = due_block(world, queue)
+            if due is not None:
+                block["learning_due"] = due
+                session["due_at_call"] = session["calls"]
+        if changed:
+            world.write_queue(queue)
+        world.write_session(session)
+    if not block:
+        return result
+    if isinstance(result, str):
+        return f"{result}\n\n{render_block(block)}"
+    return {**result, "learning": block}
+
+
+def begin_call(world: WorldStore, context: Mapping[str, Any]) -> dict[str, Any]:
+    """Count one call of a client session. The caller holds the lock and writes the session back."""
+
+    session = world.read_session(str(context["session"]))
+    session["client"] = context.get("client") or session["client"]
+    session["calls"] = int(session["calls"]) + 1
+    session["last_call_at"] = stamp()
+    return session
+
+
+def reminder_allowed(session: Mapping[str, Any]) -> bool:
+    last = session["due_at_call"]
+    return last is None or int(session["calls"]) - int(last) >= LEARNING_MIN_CALL_GAP
+
+
+def render_block(block: Mapping[str, Any]) -> str:
+    """The learning block as text, for results that are not JSON and for hooks."""
+
+    parts = []
+    if block.get("brief"):
+        parts.append(f"[learning] episode {block['episode_id']}\n{block['brief']}")
+    due = block.get("learning_due")
+    if due is not None:
+        lines = [f"[learning_due] {due['ask']}"]
+        for card in due["episodes"]:
+            detail = "; ".join(filter(None, [card.get("feedback", ""), *card.get("mismatches", [])]))
+            lines.append(f"- {card['episode_id']} ({card['outcome']}, {card['source'] or 'unjudged'}) {card['goal']} {detail}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def mark_learned(world: WorldStore, queue: dict[str, dict[str, Any]], episode_ids: Sequence[str]) -> int:
+    """Take processed episodes off the queue."""
+
+    learned = 0
+    for episode_id in episode_ids:
+        episode = world.read_episode(episode_id)
+        if episode["status"] != "closed" or episode["learning"] == "done":
+            continue
+        episode["learning"] = "done"
+        world.write_episode(episode)
+        enqueue(queue, episode)
+        learned += 1
+    return learned
+
+
+def purge_is_due(world: WorldStore) -> bool:
+    """True at most once a day, tracked by the age of a marker file."""
+
+    marker = world.root / ".purged"
+    try:
+        last = marker.read_text(encoding="utf-8")
+    except OSError:
+        last = ""
+    if last and (now() - parse_stamp(last)).days < 1:
+        return False
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(stamp(), encoding="utf-8")
+    return True
+
+
+__all__ = [
+    "attach",
+    "begin_call",
+    "compose_brief",
+    "due_block",
+    "is_due",
+    "mark_learned",
+    "pending_episodes",
+    "purge_is_due",
+    "relevance_scores",
+    "reminder_allowed",
+    "render_block",
+    "repeated_work",
+]
