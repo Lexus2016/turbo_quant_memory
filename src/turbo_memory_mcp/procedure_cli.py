@@ -196,7 +196,7 @@ def _secrets(world: Any, names: Sequence[str]) -> dict[str, str]:
     for name in names:
         try:
             value = vault.get(name)
-        except (MasterKeyUnavailable, VaultDecryptError) as exc:
+        except (MasterKeyUnavailable, VaultDecryptError, OSError) as exc:
             raise Refused(str(exc)) from None
         if value is None:
             raise Refused(f"secret {name!r} is not in the vault; store it with `turbo-memory-mcp secret-set {name}`")

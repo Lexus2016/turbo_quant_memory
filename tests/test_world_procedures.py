@@ -1590,7 +1590,7 @@ KEY_LIKE = (
 ORDINARY = (
     "deploy42", "orders_v2", "studio-prod-4417", "fluid-axis-428913-k3", "us-gov-west-1", "read-only-db-a", "2026-12-31",
     "2026-12-01T10:20:30Z", "@studio", "@studio_news", "@studio/ui", "#deployments", "O'Reilly Media", "root@localhost",
-    "Jane@Example.COM", "postgresql://db.example.com:5432/orders?sslmode=require", "smtp://robot@studio.example", "Studio <no-reply@studio.example>", "a@x.example, b@x.example",
+    "Jane@Example.COM", "postgresql://db.example.com:5432/orders?sslmode=require", "smtp://robot@studio.example", "jdbc:postgresql://db.example.com:5432/orders?sslmode=require", "Studio <no-reply@studio.example>", "a@x.example, b@x.example",
     "*.example.com", "[::1]:8080", "Hello, world!", "C:\\Users\\bob", "https://x.example/x509/svc%40p.iam.gserviceaccount.com",
     "00:1b:44:11:3a:b7",
     "mongodb+srv://cluster0.ab1cd.mongodb.net/?retryWrites=true&w=majority", "2026-12-01 10:20:30.123+02:00", "192.168.100.12", "10.0.0.5:5432", "fe80::1", "db.internal.example.com:5432",
@@ -1689,6 +1689,15 @@ PEM = f"-----BEGIN MADE UP-----\nMII{PART}\n-----END MADE UP-----"
     (json.dumps({"u": f"https://x.example/v1?key={PART}&a=b"}), PART),
     ("CFG='" + json.dumps({"password": PART}) + "'", PART),
     (f"DB_PASSWORD=q&{PART}\nX=1", f"q&{PART}"),
+    ("Server=db;User Id=sa;Password=Summer2024;", "Summer2024"),
+    ("Server=db;Password=Summer2024;User Id=sa", "Summer2024"),
+    ("Server=db;Password=48291305;User Id=sa", "48291305"),
+    (f'login {{user="svc", password="{PART}"}}', PART),
+    (f"connect(password='{PART}')", PART),
+    (f'<add key="x" password="{PART}"/>', PART),
+    (f"[password={PART}]", PART),
+    (f"user=svc password=Kq&{PART} dbname=x", f"Kq&{PART}"),
+    (f"user=svc password=Kq;{PART},x dbname=x", f"Kq;{PART},x"),
     (f"DB_PASSWORD=a;b,c={PART}'d\nX=1", f"a;b,c={PART}'d"),
     (f"DB_PASSWORD={PART} # prod", PART),
     (f"DB_PASSWORD=ab #{PART}", f"ab #{PART}"),
@@ -1704,14 +1713,75 @@ PEM = f"-----BEGIN MADE UP-----\nMII{PART}\n-----END MADE UP-----"
     (f"postgresql://svc:a/{PART}@db.example.com/x?mail=b@c.example", f"a/{PART}"),
 ])
 def test_no_piece_of_a_password_stays_open(value: str, password: str) -> None:
-    text = f"[{password}] db.example.com"
-    assert runner.mask(text, [value, *secret_parts(value, declared=True)]) == "[***] db.example.com"
+    assert _shown(value, password) == "= *** = db.example.com"
 
 
-def test_the_first_word_of_a_passphrase_stays_a_word() -> None:
-    for value in ("Password=correct horse battery", "client_secret: correct horse battery", "Server=a;Password=correct horse battery;X=1"):
-        found = secret_parts(value, declared=True)
-        assert "correct horse battery" in found and "correct" not in found
+def _shown(value: str, password: str) -> str:
+    return runner.mask(f"= {password} = db.example.com", [value, *secret_parts(value, declared=True)])
+
+
+# Every ending that a value can have in the formats people keep passwords in. No case may be fixed at the cost of another.
+FORMATS = (
+    "Server=db;User Id=sa;Password=%s;", "Server=db;User Id=sa;Password=%s", "Server=db;Password=%s;User Id=sa", "Password=%s;Encrypt=True",
+    "host=db user=svc password=%s dbname=x", "password=%s", "A=1\nDB_PASSWORD=%s\nB=2", "A=1\r\nDB_PASSWORD=%s\r\nB=2", "DB_PASSWORD=%s # prod",
+    'DB_PASSWORD="%s"\nB=2', "DB_PASSWORD='%s' # prod", "password: %s\nport: 5432", 'password: "%s"', "db: {user: svc, password: %s}",
+    'db: {user: "svc", password: "%s"}', 'db = {user="svc", password="%s"}', '<add user="svc" password="%s"/>', 'connect(host="db", password="%s")',
+    '- "POSTGRES_PASSWORD=%s"', "PGPASSWORD=%s psql -h db", "mysql --password=%s db", "Driver={SQL Server};PWD={%s};UID=sa",
+    'url = "postgres://svc:%s@db.example.com/x"', "postgres://svc:%s@db.example.com:5432/x?sslmode=require", "https://x.example/?token=%s&a=b",
+    '{\n  // local\n  "password": "%s",\n}', '{"user":"svc","password":"%s",}', "password: |\n  %s\nnext: 1", "password: |2-  # note\r\n  %s\r\n\r\nnext: 1",
+)
+
+
+@pytest.mark.parametrize("form", FORMATS)
+@pytest.mark.parametrize("password", ["Summer2024", "48291305", "sunshine", "k3v9xq2p", "Qm7xZk91pLw", "Kq&vR2xLm9Zt7", "a+b=c/d%e!f*g^h~i"])
+def test_every_password_is_found_in_every_format(form: str, password: str) -> None:
+    from urllib.parse import quote
+
+    written = quote(password, safe="") if "://" in form else password
+    text = form % written
+    for value in (text, json.dumps({"config": {"text": text}}), json.dumps(json.dumps([text]))):
+        assert _shown(value, password) == "= *** = db.example.com", value
+
+
+@pytest.mark.parametrize("form", FORMATS)
+def test_what_stands_beside_a_password_stays_usable(form: str) -> None:
+    value = form % "Qm7xZk91pLw"
+    text = "db.example.com 5432 svc sa psql dbname User Id sslmode require SQL Server local prod"
+    assert runner.mask(text, [value, *secret_parts(value, declared=True)]) == text
+
+
+def test_a_password_is_found_below_many_layers() -> None:
+    value = f"password={PART}"
+    for layer in range(6):
+        value = json.dumps({f"layer{layer}": value})
+    assert _shown(value, PART) == "= *** = db.example.com"
+
+
+def test_a_port_is_not_a_password(shell: Shell) -> None:
+    shell.world("set_secret", name="UI", value="UI=http://localhost:54321/@studio/ui")
+    assert shell.world("start_task", goal="open http://localhost:54321/ and check")["status"] == "ok"
+
+
+def test_a_secret_with_a_quotation_mark_may_reach_over_two_values() -> None:
+    assert masked_answer('["<71<K%9", "\\""]', ['<71<K%9"'])[1] == "***"
+
+
+def test_a_vault_that_cannot_be_read_refuses_the_run(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    from turbo_memory_mcp.secrets import SecretsStore
+
+    shell.world("set_secret", name="API_KEY", value=PART)
+    shell.save(secrets=["API_KEY"])
+    monkeypatch.setattr(SecretsStore, "get", lambda *_: (_ for _ in ()).throw(PermissionError("held")))
+    code, answer = shell("test", "double")
+    assert code == 2 and answer["status"] == "refused"
+
+
+def test_masking_with_a_large_configuration_is_quick() -> None:
+    value = "\n".join(f"SERVICE_{number}_PASSWORD=pw{number * 7919}x{number}&{number}" for number in range(600))
+    parts = [value, *secret_parts(value, declared=True)]
+    began = time.process_time()
+    assert runner.mask(f"a pw7919x1&1 b {'text ' * 2000}", parts).startswith("a *** b")
+    assert time.process_time() - began < 8
 
 
 def test_random_passwords_are_found_in_every_kind_of_configuration() -> None:
@@ -1723,10 +1793,11 @@ def test_random_passwords_are_found_in_every_kind_of_configuration() -> None:
     for _ in range(150):
         password = "".join(dice.choices(signs, k=24)).strip()
         for value in (
-            f"A=1\nDB_PASSWORD={password}\nB=2", f"Server=a;Password={password};X=1", json.dumps({"c": f"Server=a;Password={password};X=1"}),
+            f"A=1\nDB_PASSWORD={password}\nB=2", f"Server=a;Password={password};X=1", f"Password={password};User Id=sa", f'x {{password="{password}"}}',
+            json.dumps({"c": f"Server=a;Password={password};X=1"}),
             f"postgres://svc:{password}@db.example.com/x" if " " not in password else f"password: {password}",
         ):
-            assert runner.mask(f"[{password}]", [value, *secret_parts(value, declared=True)]) == "[***]", value
+            assert _shown(value, password) == "= *** = db.example.com", value
 
 
 def test_the_password_of_a_connection_url_shows_nowhere(shell: Shell) -> None:

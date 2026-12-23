@@ -33,7 +33,7 @@ _SECRET_NAME_RE = re.compile(
 _BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
-_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://(.*)", re.DOTALL)
+_URL_RE = re.compile(r"[a-z][a-z0-9+.:-]*://(.*)", re.DOTALL)  # also jdbc:postgresql://
 _ADDRESS_RE = re.compile(
     rf"[^@\s:/]+@(?:(?i:{_HOST})|localhost)|{_HOST}(?::\d+)?|\[?[0-9a-f]{{0,4}}(?::[0-9a-f]{{0,4}}){{2,7}}(?:\]:\d+)?"
 )
@@ -44,16 +44,19 @@ _KEY_SHAPE_RE = re.compile(
     r"|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7,}"
 )
 _LOGIN_RE = re.compile(r"://([^\s/?#@:]*)(?::([^\s/?#]*))?@")
-# Drivers also take a password with a raw "/", "?" or "#".
-_LOOSE_LOGIN_RE = re.compile(r"://([^\s/?#@:]*):([^\s\"']{1,500})@")
-_NAME = r"(?<![\w.-])([\w.-]+)[ \t]*"
-_PAIR_RE = re.compile(rf"""{_NAME}(?:=|:[ \t])[ \t]*(?:"([^"]*)"(?=[\s;&,]|$)|'([^']*)'(?=[\s;&,]|$)|([^\s;&,"']*))""")
-_MORE_PAIRS_RE = re.compile(r"[\s;&,\"'][\w.-]+[ \t]*(?:=|:[ \t])")
-# Where an unquoted value may end: with the line, at a semicolon, at an ampersand.
-_LONGER_VALUES = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,4096}", r"[^;\n]{1,4096}", r"[^&\s]{1,4096}"))
-_BLOCK_RE = re.compile(rf"{_NAME}:[ \t]*[|>][-+]?[ \t]*\n((?:[ \t]+[^\n]*(?:\n|$))+)")
+# Drivers also take a password with a raw "/", "?" or "#". What starts like ":443/" is a port.
+_LOOSE_LOGIN_RE = re.compile(r"://([^\s/?#@:]*):(?!\d{2,5}/)([^\s\"']{1,500})@")
+# name= or name: with a space; after a quoted name, as in JSON, the space may be missing.
+_NAME = r"""([\w.-]+)(?:["'][ \t]*[:=]|[ \t]*(?:=|:[ \t]))"""
+_PAIR_RE = re.compile(rf"""(?<![\w.-]){_NAME}[ \t]*(?P<value>"([^"]*)"|'([^']*)'|\{{([^{{}}\n]*)\}}|([^\s;&,"']*))""")
+_AFTER_QUOTES = ("", *" \t\n;&,})]>/")
+_MORE_PAIRS_RE = re.compile(rf"""[\s;&,"']{_NAME}""")
+_MOST_PAIRS = 4  # a password that looks like more pairs than that is a line of pairs
+# Where an unquoted value may end: with the line, at a semicolon, at an ampersand, at a space.
+_READINGS = tuple(re.compile(pattern) for pattern in (r"[^\n]{1,1024}", r"[^;\n]{1,1024}", r"[^&\s]{1,1024}", r"\S{1,1024}"))
+_BLOCK_RE = re.compile(r"(?<![\w.-])([\w.-]+):[ \t]*[|>][-+\d]*[ \t]*(?:#[^\n]*)?\n((?:[ \t]*\n|[ \t]+[^\n]*(?:\n|$))+)")
 _COMMENT_RE = re.compile(r"[ \t]#.*")
-_DEEPEST_FIELD = 4  # JSON in an .env file, a connection string in it, a URL in that
+_DEEPEST_FIELD = 8  # texts inside texts: JSON in an .env file, a connection string in it, a URL in that
 _BETWEEN_WORDS_RE = re.compile(r"[\s,;]+")
 _AROUND_WORDS = "@#<>()\"'!?*.:"
 _SEPARATORS_RE = re.compile("[-_./:'\u2019&()\\\\]+")
@@ -164,7 +167,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
 
     parts: list[str] = []
     item = _json_of(value)[0]
-    waiting = [(item, "", False, 0)] if isinstance(item, (dict, list)) else _fields(value, 1)
+    waiting = [(item, "", False, 0)] if isinstance(item, (dict, list, str)) else _fields(value, 1)
     seen = set()
     while waiting:
         item, name, in_password, depth = waiting.pop()
@@ -201,33 +204,33 @@ _Field = tuple[Any, str, bool, int]
 def _fields(text: str, depth: int) -> list[_Field]:
     """The named values of a text such as ``host=db password=x``, an .env file or the query of a URL."""
 
+    text = text.replace("\r\n", "\n")
     fields = _logins(text, depth)
     for block in _BLOCK_RE.finditer(text):
         fields.append(_field(block.group(1), textwrap.dedent(block.group(2)), depth))
     for match in _PAIR_RE.finditer(text):
-        name, double, single, short = match.groups()
-        if short is None:
-            fields.append(_field(name, double if single is None else single, depth))
-            continue
-        # Nothing says where an unquoted value ends, so take every reading that does not run into the next pair.
-        named = _PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name)
-        readings = {short}
-        for pattern in _LONGER_VALUES:
-            longer = pattern.match(text, match.start(4))
+        name = match.group(1)
+        inside = next((group for group in match.group(3, 4, 5) if group is not None), None)
+        if inside is not None:
+            fields.append(_field(name, inside, depth))
+            if text[match.end():match.end() + 1] in _AFTER_QUOTES:
+                continue
+        # Nothing says where the value ends, so every reading of it counts: a password may hold any separator.
+        readings = {match.group(6) or ""}
+        for pattern in _READINGS:
+            longer = pattern.match(text, match.start("value"))
             if longer is None:
                 continue
             line = longer.group().strip()
-            reading = _COMMENT_RE.sub("", line).strip()
-            more = _MORE_PAIRS_RE.search(line) is not None
-            if not more:
-                quoted = len(reading) > 1 and reading[0] == reading[-1] and reading[0] in "\"'"
-                readings.add(reading[1:-1] if quoted else reading)
-            if named and (more or reading != line):
-                # A password such as "x&y=z #1" only looks like more pairs or a comment: keep it whole as well.
+            following = [more.start() for more in _MORE_PAIRS_RE.finditer(line)]
+            readings.add(_COMMENT_RE.sub("", line[:following[0]] if following else line).strip())
+            if len(following) <= _MOST_PAIRS and (_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name)):
+                # What looks like more pairs or a comment may belong to the password too. Not to be split again.
                 fields.append(_field(name, line, _DEEPEST_FIELD))
-        whole, *pieces = sorted(readings, key=len, reverse=True)
-        fields.append(_field(name, whole, depth))
-        fields.extend((piece, "", False, depth) for piece in pieces)  # the first word of a passphrase is just a word
+        for reading in readings:
+            quoted = len(reading) > 1 and reading[0] == reading[-1] and reading[0] in "\"'"
+            plain = reading[1:-1] if quoted else reading
+            fields += [_field(name, form, depth) for form in {plain, plain.rstrip("\"')]}>/")}]
     return fields
 
 
