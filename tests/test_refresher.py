@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from turbo_memory_mcp import server
+from turbo_memory_mcp import index_sync, server
 from turbo_memory_mcp.locks import ScopeLocks, project_lock_key
 from turbo_memory_mcp.refresher import IndexRefresher, RefreshProgress
 
@@ -113,7 +113,7 @@ def test_background_refresh_picks_up_files_edited_mid_job(tmp_path: Path) -> Non
 
     def _run(cwd: Any, environ: Any, max_files: int, max_items: int) -> RefreshProgress:
         nonlocal batches
-        progress = server._run_refresh_batch(cwd, environ, max_files, max_items)
+        progress = index_sync._run_refresh_batch(cwd, environ, max_files, max_items)
         batches += 1
         if batches == 1:
             paths[1].write_text("# doc-01\n\nRewritten while the job was running.", encoding="utf-8")
@@ -264,12 +264,12 @@ def test_interrupted_index_run_is_mirrored_by_a_later_refresh(tmp_path: Path) ->
 
     # The process dies after ingestion wrote the manifests, before the mirror.
     with (
-        patch.object(server, "_apply_project_index_sync_plan", side_effect=RuntimeError("killed")),
+        patch.object(index_sync, "_apply_project_index_sync_plan", side_effect=RuntimeError("killed")),
         pytest.raises(RuntimeError),
     ):
-        server.refresh_project_batch(store, max_files=None, max_items=None)
+        index_sync.refresh_project_batch(store, max_files=None, max_items=None)
 
-    server.refresh_project_batch(store, max_files=None, max_items=None)
+    index_sync.refresh_project_batch(store, max_files=None, max_items=None)
 
     mirrored = _mirror_content(project_root, env, "doc-00.md")
     assert mirrored and all("Edited body that must reach the mirror" in text for text in mirrored)

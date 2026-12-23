@@ -7,14 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
+from turbo_memory_mcp.index_sync import _repair_global_retrieval_if_needed, _repair_project_retrieval_if_needed
 from turbo_memory_mcp.retrieval_index import RetrievalIndex
-from turbo_memory_mcp.server import (
-    _repair_global_retrieval_if_needed,
-    _repair_project_retrieval_if_needed,
-    build_runtime_context,
-    index_paths_impl,
-    semantic_search_impl,
-)
+from turbo_memory_mcp.server import build_runtime_context, index_paths_impl, semantic_search_impl
 from turbo_memory_mcp.store import GLOBAL_SCOPE, PROJECT_SCOPE, MemoryStore
 
 _STAMP = "2026-01-01T00:00:00Z"

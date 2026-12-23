@@ -4,11 +4,8 @@ from typing import Any
 
 import pytest
 
-import turbo_memory_mcp.server as server_module
-from turbo_memory_mcp.server import (
-    _rebuild_scope_index_after_error,
-    _rebuild_scope_index_for_format_change,
-)
+from turbo_memory_mcp import index_sync
+from turbo_memory_mcp.index_sync import _rebuild_scope_index_after_error, _rebuild_scope_index_for_format_change
 from turbo_memory_mcp.store import GLOBAL_SCOPE, PROJECT_SCOPE
 
 # NOTE: drift-repair reconciliation (_repair_project/global_retrieval_if_needed)
@@ -56,7 +53,7 @@ def test_format_change_rebuild_logs_and_syncs_scope(
         def sync_global(self) -> None:
             calls["global"] += 1
 
-    monkeypatch.setattr(server_module, "RetrievalIndex", _FakeRetrievalIndex)
+    monkeypatch.setattr(index_sync, "RetrievalIndex", _FakeRetrievalIndex)
 
     _rebuild_scope_index_for_format_change(_FakeStore(), PROJECT_SCOPE)  # type: ignore[arg-type]
     assert calls == {"project": 1, "global": 0}
