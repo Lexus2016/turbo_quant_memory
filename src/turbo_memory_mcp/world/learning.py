@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .brief import build_brief, rank, unlearned_failures
-from .episodes import GOAL_FROM_CALL, open_episode, sweep_idle
+from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
     KIND_PROCEDURE,
@@ -37,6 +37,11 @@ _ASK = (
     "Consolidate these finished tasks with ONE update_world_model(ops, episode_ids) call, before your final answer or "
     "between tasks. Save only what will hold next time. Prefer revise or merge; create only when nothing covers it. "
     "If nothing is worth keeping, pass ops=[]."
+)
+_PROCEDURE_HINT = (
+    "This work keeps succeeding. If its steps are mechanical, write them once with save_procedure: code that turns the "
+    "input you collect into the finished result, tests taken from accepted cases, rule_keys of the rules it applies. "
+    "Then run `turbo-memory-mcp procedure test <key>`; next time one command replaces the steps."
 )
 _NUMBER_RE = re.compile(r"\d+")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
@@ -116,12 +121,19 @@ def _step_signature(steps: Sequence[str]) -> tuple[str, ...]:
 
 
 def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
-    """Step sequences that succeeded REPEATS_FOR_PROCEDURE times and have no procedure of that task type yet."""
+    """Work that keeps succeeding and that no procedure covers yet, most frequent first.
+
+    The strong sign is one sequence of steps that succeeded REPEATS_FOR_PROCEDURE
+    times. Agents rarely report steps, so as many successes of one task type that
+    a person or a check confirmed count as well.
+    """
 
     counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
     latest: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
     for episode in world.list_episodes():
-        if episode["outcome"] != OUTCOME_SUCCESS or not episode["steps"]:
+        if episode["outcome"] != OUTCOME_SUCCESS:
+            continue
+        if not episode["steps"] and not (episode["task_type"] and is_trusted(episode)):
             continue
         signature = (episode["task_type"], _step_signature(episode["steps"]))
         counts[signature] += 1
@@ -130,15 +142,22 @@ def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
         task_type for entry in world.read_index().values()
         if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED for task_type in entry["task_types"]
     }
-    return [
-        {
-            "task_type": signature[0], "times": times,
-            "steps": [_clip(step, 160) for step in latest[signature]["steps"][:12]],
-            "hint": "This sequence keeps succeeding. Turn it into a procedure with save_procedure.",
-        }
-        for signature, times in counts.most_common()
-        if times >= REPEATS_FOR_PROCEDURE and signature[0] not in covered
-    ]
+    candidates = []
+    for (task_type, sequence), times in counts.most_common():
+        if times < REPEATS_FOR_PROCEDURE or task_type in covered:
+            continue
+        candidate: dict[str, Any] = {"task_type": task_type, "times": times, "hint": _PROCEDURE_HINT}
+        if sequence:
+            candidate["steps"] = [_clip(step, 160) for step in latest[(task_type, sequence)]["steps"][:12]]
+        candidates.append(candidate)
+    return candidates
+
+
+def _offer_is_due(times: int) -> bool:
+    """Offer at 3 successes, then at 6, 12, 24: an agent that saw no use in it is not asked every time."""
+
+    quotient, rest = divmod(times, REPEATS_FOR_PROCEDURE)
+    return rest == 0 and quotient & (quotient - 1) == 0
 
 
 def relevance_scores(world: WorldStore, goal: str) -> dict[str, float]:
@@ -225,6 +244,10 @@ def attach(
             if due is not None:
                 block["learning_due"] = due
                 session["due_at_call"] = session["calls"]
+        if tool == "finish_task" and "procedure_candidates" not in block.get("learning_due", {}):
+            offers = [item for item in repeated_work(world) if _offer_is_due(item["times"])]
+            if offers:
+                block["procedure_candidates"] = offers[:1]
         if changed:
             world.write_queue(queue)
         world.write_session(session)

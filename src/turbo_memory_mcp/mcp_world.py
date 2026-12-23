@@ -29,8 +29,8 @@ WORLD_MODEL_DEFAULT = False
 # Clients cut server instructions at 2-4 thousand characters, so this comes first.
 WORLD_INSTRUCTIONS = (
     "This project keeps a world model: confirmed rules, a map and tested procedures learned from earlier tasks. "
-    "Before any other work on a task, call start_task(goal, task_type) and follow its brief; run a listed procedure "
-    "instead of repeating its steps by hand. "
+    "Before any other work on a task, call start_task(goal, task_type) and follow its brief, unless the prompt already "
+    "carries a [tqmemory episode] brief; run a listed procedure instead of repeating its steps by hand. "
     "When a result is reviewed (a person or an automatic check accepts, rejects or corrects it), call "
     "finish_task(outcome, outcome_source, feedback=<the reviewer's words>) for that item; each reviewed item of a queue "
     "is a task of its own. If results are not reviewed, keep one task for the whole queue and finish it at the end. "

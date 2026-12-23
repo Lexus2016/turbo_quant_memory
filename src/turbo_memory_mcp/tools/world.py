@@ -63,6 +63,11 @@ _NO_SESSION = {"session": "direct", "client": None, "learning": True}
 FORMATS = ("json", "hook")
 _SIMILAR_SCORE = 0.82
 _MAX_GOAL_CHARS = 2000
+# People correct in passing, and an agent then agrees and forgets. This line is what turns it into evidence.
+_CORRECTION_NUDGE = (
+    "If the user's message corrects or judges your work or states how this project does things, first record it: "
+    "finish_task(outcome, outcome_source='human', feedback=<their words>), then update_world_model."
+)
 
 
 def _answer(action: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -151,9 +156,12 @@ def start_task_impl(
     if not hook:
         result.pop("facts", None)
         return result
-    if result["status"] != "ok" or not result["facts"]:
+    if result["status"] != "ok":
         return {}  # a hook must never disturb the prompt it rides on
-    return _hook_output("UserPromptSubmit", f"[tqmemory episode {result['episode_id']}]\n{result['brief']}")
+    lines = [f"[tqmemory episode {result['episode_id']}] {_CORRECTION_NUDGE}"]
+    if result["facts"]:
+        lines.append(result["brief"])
+    return _hook_output("UserPromptSubmit", "\n".join(lines))
 
 
 def _current_episode(world: WorldStore, queue: Mapping[str, Any], session: Mapping[str, Any], given: Any) -> str:

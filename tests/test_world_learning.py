@@ -163,9 +163,9 @@ def test_the_stop_hook_asks_once_and_the_next_session_asks_again(world: World) -
     assert world.session("s2")("consolidation_queue", format="hook") != {}
 
 
-def test_the_prompt_hook_opens_a_task_silently_and_continues_it(world: World) -> None:
-    quiet = world("start_task", goal="first prompt", format="hook")
-    assert quiet == {}  # nothing learned yet: the prompt is not disturbed
+def test_the_prompt_hook_opens_a_task_and_continues_it(world: World) -> None:
+    first = world("start_task", goal="first prompt", format="hook")["hookSpecificOutput"]["additionalContext"]
+    assert "outcome_source='human'" in first and "World model brief" not in first and estimate_tokens(first) < 120
     open_episodes = world.store.read_queue()["open"]
     world("start_task", goal="go on", format="hook")
     assert world.store.read_queue()["open"].keys() == open_episodes.keys()
@@ -259,6 +259,22 @@ def test_repeated_successful_steps_are_offered_as_a_procedure(world: World) -> N
         candidates = world("consolidation_queue").get("procedure_candidates", [])
         assert bool(candidates) == (number == 2)
     assert candidates[0]["times"] == 3 and candidates[0]["task_type"] == "publishing"
+
+
+def test_three_checked_successes_of_one_kind_offer_a_procedure_with_growing_pauses(world: World) -> None:
+    offered = []
+    for number in range(1, 13):
+        world("start_task", goal=f"package {number}", task_type="publishing")
+        done = world("finish_task", outcome="success", outcome_source="check", feedback="accepted")
+        block = done.get("learning", {})
+        if "procedure_candidates" in {**block, **block.get("learning_due", {})}:
+            offered.append(number)
+    assert offered[0] == 3 and 12 in offered and len(offered) <= 5
+    for number in range(3):
+        world("start_task", goal=f"note {number}", task_type="notes")
+        last = world("finish_task", outcome="success", outcome_source="agent")
+    assert all(item["task_type"] != "notes" for item in world("consolidation_queue")["procedure_candidates"])
+    assert last["status"] == "ok"
 
 
 def test_search_finds_world_elements_with_their_state(world: World) -> None:
