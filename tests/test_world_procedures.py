@@ -1058,11 +1058,38 @@ def test_the_brief_names_a_command_that_reaches_this_installation(monkeypatch: p
     from turbo_memory_mcp.world.command import cli_command
 
     own = Path(sys.executable).parent / "turbo-memory-mcp"
-    for found, expected in ((str(own), "turbo-memory-mcp"), (str(tmp_path / "turbo-memory-mcp"), "-m turbo_memory_mcp"), (None, sys.executable)):
+    for found, expected in ((str(own), "turbo-memory-mcp"), (str(tmp_path / "turbo-memory-mcp"), "-m turbo_memory_mcp"), (None, Path(sys.executable).as_posix())):
         cli_command.cache_clear()
         monkeypatch.setattr("shutil.which", lambda _name, found=found: found)
         assert expected in cli_command()
     cli_command.cache_clear()
+
+
+def _shells() -> list[list[str]]:
+    import shutil
+
+    if sys.platform != "win32":
+        return [["sh", "-c"]]
+    # Not the "bash" of System32: that one belongs to WSL.
+    git = Path(os.environ.get("PROGRAMFILES", "C:/Program Files")) / "Git" / "bin" / "bash.exe"
+    found = [([str(git), "-c"], git.exists()), (["powershell", "-NoProfile", "-Command"], shutil.which("powershell")), (["cmd", "/c"], True)]
+    return [argv for argv, present in found if present]
+
+
+@pytest.mark.parametrize("argv", _shells(), ids=lambda argv: Path(argv[0]).stem)
+def test_the_full_command_works_in_every_shell(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from turbo_memory_mcp import __version__
+    from turbo_memory_mcp.world.command import cli_command
+
+    cli_command.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr("shutil.which", lambda _name: None)
+        command = cli_command()
+    cli_command.cache_clear()
+    done = subprocess.run([*argv, f"{command} --version"], capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0 and __version__ in done.stdout, done.stderr
 
 
 def test_a_retested_procedure_still_follows_its_rules(shell: Shell) -> None:
@@ -1439,7 +1466,8 @@ def test_a_cut_anywhere_in_an_escaped_secret_leaves_no_part_of_it(secret: str, f
         assert len(runner._stream_text(capture, [secret], killed=False)) <= 55, form[:kept]
 
 
-@pytest.mark.parametrize("flood", ["\\" * 65_535 + "z", "\\" * 65_536, "%25" * 21_800, "&" * 65_536, "&" + "a" * 65_000, "\\u00" * 16_000])
+@pytest.mark.parametrize("flood", ["\\" * 65_535 + "z", "\\" * 65_536, "%25" * 21_800, "&" * 65_536, "&" + "a" * 65_000, "\\u00" * 16_000],
+                         ids=["odd-slashes", "slashes", "percent", "ampersands", "long-name", "cut-escapes"])  # pytest puts the id into the environment
 def test_no_output_makes_masking_slow(flood: str) -> None:
     capture = type("Capture", (), {"truncated": True, "kept": flood.encode()})()
     began = time.process_time()

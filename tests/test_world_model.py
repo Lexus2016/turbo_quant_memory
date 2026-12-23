@@ -302,7 +302,7 @@ def test_revise_needs_the_expected_version(world: World) -> None:
 
 def _revise_in_process(home: str, start: Any, value: str, results: Any) -> None:
     retrieval_index.build_default_embedder = WordEmbedder  # a new process has no fixtures
-    world = World(Path(home), session=value)
+    world = World(Path(home), session=value.replace(":", "-"))  # the session names a file
     episode = world.reviewed(f"make it {value}", source="human")
     start.wait(30)
     answer = world(
