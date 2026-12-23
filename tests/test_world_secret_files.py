@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import time
 
 import pytest
 
@@ -584,6 +585,12 @@ def _encoded(text: str, width: int = 0) -> str:
 
 
 REPORTED = [
+    ("[passwords]\nWiFi - guest = Summer2024\n", "Summer2024"),
+    ("[passwords]\nadmin --old = Summer2024\n", "Summer2024"),
+    ("DB password - prod = Summer2024\nport = 5432\n", "Summer2024"),
+    ("MYSQLPW=Summer2024\n", "Summer2024"),
+    ('{"pW": "Summer2024"}', "Summer2024"),
+    ("kind: Secret\ndata:\n  application.yml: >-\n" + _encoded("db:\n  password: Summer2024\n# " + "x " * 60, 76) + "\n", "Summer2024"),
     ("[passwords]\nadmin = Summer2024 ; main db\n", "Summer2024"),
     ('[passwords]\nadmin = "Summer2024" # main db\n', "Summer2024"),
     ("\ufeff[passwords]\nadmin = Summer2024\n", "Summer2024"),
@@ -689,3 +696,17 @@ def test_a_password_in_entities_and_quotes_is_cut_out_of_an_answer() -> None:
     answer = '{"login": "Summer2024", "parts": ["db.example.com", "orders"]}'
     shown = masked_answer(answer, [value, *secret_parts(value, declared=True)])[1]
     assert shown == {"login": "***", "parts": ["db.example.com", "orders"]}
+
+
+@pytest.mark.parametrize("name", ["ini", "json", "yaml", "name"])
+def test_long_runs_are_read_in_linear_time(name: str) -> None:
+    spaces = " " * 60_000
+    value = {
+        "ini": f"[passwords]\na = x{spaces}y\n",
+        "json": f'{{"password": "x{spaces}y"}}',
+        "yaml": f'password: "x{spaces}y"\n',
+        "name": '{"' + "password_" * 7_000 + '": {"a": "Summer2024"}}',
+    }[name]
+    started = time.process_time()
+    secret_parts(value, declared=True)
+    assert time.process_time() - started < 3

@@ -32,18 +32,19 @@ _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
 # Which parts of a composed secret are secrets of their own: the value decides. A name can only add secrecy,
 # never take it away, so no name can open a field that holds a key.
-_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|(?<![A-Z])PW)$|пароль|pass(?:es)?$", re.IGNORECASE)
+_PASSWORD_NAME_RE = re.compile(r"password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|pW|PW)$|пароль|pass(?:es)?$", re.IGNORECASE)
 _SECRET_NAME_RE = re.compile(
     r"secret|(?<!max)(?<!max_)(?<!min_)tokens?$|(?:api|access|private|auth)[-_ ]?keys?$", re.IGNORECASE
 )
 # password_changed, secret_docs: such a name says more, so a date or an address in it is what it seems.
-_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|(?<![A-Z])PW)|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
+_BARE_NAME_RE = re.compile(r"(?:password|passwd|passphrase|pwd|(?-i:(?<![a-z])pw|Pw|pW|PW)|пароль|pass|secret|token|key)(?:s|es)?$", re.IGNORECASE)
 # password_policy: {length: 8} is about passwords and holds none. The word comes after "password" and starts
 # there: config_passwords and platform_passwords do hold them.
 _ABOUT_PASSWORDS_RE = re.compile(
     r"(?i:password|passwd|passphrase|pwd|пароль|pass|pw)s?(?:.*(?:[-_. ]|(?<=[a-z0-9])(?=[A-Z])))?"
     r"(?i:polic|rule|setting|option|config|require|valid|reset|hash|encod|strength|length|expir|histor|hint|manager|field|form)"
 )
+_LONGEST_NAME = 200
 _DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}|\d{4}/\d{2}/\d{2}|\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+ ?(?:Z|[+-]\d{2}:?\d{2})?)?")
 _HOST = r"(?:[a-z0-9-]+\.)+[a-z]{2,24}"
 _URL_RE = re.compile(r"[a-z][a-z0-9+.:-]*://(.*)", re.DOTALL)  # also jdbc:postgresql://
@@ -89,14 +90,13 @@ _JSON_COMMENT_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|//[^\n]*|/\*.{0,8192}
 _JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|,(?=\s*[}\]])', re.DOTALL)
 _YAML_RE = re.compile(r"^[ \t]*- |:(?:[ \t]|$)", re.MULTILINE)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
-_INI_COMMENT_RE = re.compile(r"\s+[;#].*", re.DOTALL)
+_INI_COMMENT_RE = re.compile(r"(?<!\s)\s+[;#].*", re.DOTALL)
 _JSON = json.JSONDecoder(strict=False)
 _LABELS = ("name", "key", "parameterkey")
 _LABELLED = ("value", "parametervalue")
 _NO_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[A-Za-z])(?![nrt]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2})")  # SQL01\SQLEXPRESS
 _CONTINUED_RE = re.compile(r"\\\r?\n[ \t]*")
 _BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{4,}={1,2}")
-_WRAPPED_RE = re.compile(r"\s*\n\s*")  # the base64 command breaks its lines at 76 characters
 _MOST_CONTAINERS = 100_000
 _DOTTED_RE = re.compile(r"(?:[\w-]{1,64}\.){100}")  # a.b.c = 1 is a table for every dot
 # Settings and types under a name of a password, as in password: {type: string, required: true}.
@@ -283,8 +283,12 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
     return list(dict.fromkeys(parts))
 
 
+def _is_about_passwords(name: str) -> bool:
+    return len(name) <= _LONGEST_NAME and _ABOUT_PASSWORDS_RE.search(name) is not None
+
+
 def _names_passwords(name: str, part: Any) -> bool:
-    if isinstance(part, (dict, list)) and _ABOUT_PASSWORDS_RE.search(name) is not None:
+    if isinstance(part, (dict, list)) and _is_about_passwords(name):
         return False
     return _PASSWORD_NAME_RE.search(name) is not None
 
@@ -455,8 +459,8 @@ def _ini_secrets(text: str) -> dict[str, dict[str, list[str]]]:
             section: {
                 key: _ini_readings(value) for key, value in reader.items(section)
                 if any(_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name) for name in (section, key))
-                and " -" not in key  # a command, not a name
-                and not (value[:1] in ("{", "[") and _ABOUT_PASSWORDS_RE.search(key))
+                and (" --" not in key or _PASSWORD_NAME_RE.search(section))  # a command, not a name
+                and not (value[:1] in ("{", "[") and _is_about_passwords(key))
             }
             for section in reader.sections()
         }
@@ -477,7 +481,7 @@ def _unquoted(text: str) -> str:
 def _decoded(text: str) -> str:
     """What a text in base64 says, if that is a text too."""
 
-    text = _WRAPPED_RE.sub("", text)
+    text = "".join(text.split())  # the base64 command breaks its lines, YAML folds them
     if _BASE64_RE.fullmatch(text) is None:
         return ""
     try:
