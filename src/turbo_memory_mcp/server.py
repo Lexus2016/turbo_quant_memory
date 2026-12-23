@@ -24,20 +24,14 @@ from .contracts import (
     PRODUCT_NAME,
     RECENT_CONTEXT_FORMATS,
     SERVER_ID,
-    build_delete_secret_payload,
-    build_get_secret_missing_payload,
-    build_get_secret_payload,
     build_health_payload,
-    build_list_secrets_payload,
     build_note_write_payload,
     build_recent_context_hook_payload,
     build_recent_context_item_payload,
     build_recent_context_payload,
     build_scope_payload,
-    build_secret_error_payload,
     build_self_test_payload,
     build_server_info_payload,
-    build_set_secret_payload,
     render_recent_context_text,
 )
 from .daemon import (
@@ -74,15 +68,13 @@ from .identity import (
 from .index_maintenance import IndexMaintenance
 from .index_sync import (
     DEFAULT_REFRESHER,
-    _apply_project_index_sync_plan,
     _refresh_global_retrieval_if_needed,
     _refresh_project_for_read,
     _remove_retrieval_note,
     _sync_global_note_change,
     _sync_project_note_change,
 )
-from .ingestion import assess_project_index_freshness, index_paths_with_sync_plan
-from .knowledge_lint import lint_knowledge_base
+from .ingestion import assess_project_index_freshness
 from .locks import DEFAULT_SCOPE_LOCKS, GLOBAL_LOCK_KEY, ScopeLocks, project_lock_key
 from .migrations import format_pending_warning
 from .project_catalog import (
@@ -102,12 +94,6 @@ from .project_catalog import (
 )
 from .retrieval import MAX_SEMANTIC_LIMIT, format_probe_error, probe_read_path, semantic_search
 from .retrieval_index import RetrievalIndex
-from .secrets import (
-    AuditLog,
-    MasterKeyUnavailable,
-    SecretsStore,
-    VaultDecryptError,
-)
 from .store import (
     ENV_STORAGE_HOME,
     GLOBAL_SCOPE,
@@ -124,6 +110,22 @@ from .store import (
     resolve_storage_root,
 )
 from .telemetry import build_usage_snapshot, record_hydration_usage, record_semantic_search_usage
+from .tools.docs import (
+    _tool_index_paths,
+    _tool_lint_knowledge_base,
+    index_paths_impl,
+    lint_knowledge_base_impl,
+)
+from .tools.secrets import (
+    _tool_delete_secret,
+    _tool_get_secret,
+    _tool_list_secrets,
+    _tool_set_secret,
+    delete_secret_impl,
+    get_secret_impl,
+    list_secrets_impl,
+    set_secret_impl,
+)
 from .workspace.models import FILE_CHANGED, FILE_DELETED, SessionRow, VersionRecord
 from .workspace.paths import to_relative
 from .workspace.runtime import WorkspaceRuntime
@@ -1047,24 +1049,6 @@ def _tool_recent_context(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -
     )
 
 
-def _tool_index_paths(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return index_paths_impl(
-        paths=kwargs.get("paths"),
-        mode=str(kwargs.get("mode", "incremental")),
-        cwd=cwd,
-        environ=environ,
-    )
-
-
-def _tool_lint_knowledge_base(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return lint_knowledge_base_impl(
-        paths=kwargs.get("paths"),
-        max_issues=int(kwargs.get("max_issues", 200)),
-        cwd=cwd,
-        environ=environ,
-    )
-
-
 def _tool_link_entities(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
     return link_entities_impl(
         str(kwargs["source_uri"]),
@@ -1095,27 +1079,6 @@ def _tool_get_related_entities(kwargs: Mapping[str, Any], *, cwd: Any, environ: 
         cwd=cwd,
         environ=environ,
     )
-
-
-def _tool_set_secret(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return set_secret_impl(
-        str(kwargs["name"]),
-        str(kwargs["value"]),
-        cwd=cwd,
-        environ=environ,
-    )
-
-
-def _tool_get_secret(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return get_secret_impl(str(kwargs["name"]), cwd=cwd, environ=environ)
-
-
-def _tool_list_secrets(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return list_secrets_impl(cwd=cwd, environ=environ)
-
-
-def _tool_delete_secret(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return delete_secret_impl(str(kwargs["name"]), cwd=cwd, environ=environ)
 
 
 TOOL_HANDLERS: dict[str, Callable[..., Any]] = {
@@ -2310,198 +2273,9 @@ def recent_context_impl(
     return payload
 
 
-def index_paths_impl(
-    paths: list[str] | None = None,
-    *,
-    mode: str = "incremental",
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    _, store = build_runtime_context(cwd=cwd, environ=environ)
-    runtime_cwd = Path(cwd).expanduser().resolve() if cwd is not None else store.project.project_root
-    payload, sync_plan = index_paths_with_sync_plan(store, paths=paths, mode=mode, cwd=runtime_cwd)
-    _apply_project_index_sync_plan(store, sync_plan)
-    return payload
-
-
-def lint_knowledge_base_impl(
-    paths: list[str] | None = None,
-    *,
-    max_issues: int = 200,
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    _, store = build_runtime_context(cwd=cwd, environ=environ)
-    runtime_cwd = Path(cwd).expanduser().resolve() if cwd is not None else store.project.project_root
-    return lint_knowledge_base(store, paths=paths, max_issues=max_issues, cwd=runtime_cwd)
-
-
 # ---------------------------------------------------------------------------
 # Secrets (Phase 9)
 # ---------------------------------------------------------------------------
-
-
-def _vault_error_hint(exc: Exception) -> str:
-    """Build a non-empty, surfaceable hint for an unexpected vault error.
-
-    Guards against the original bug where ``str(InvalidTag()) == ""`` produced
-    an opaque, message-less MCP error (DEFECT A backstop).
-    """
-    detail = str(exc).strip()
-    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
-
-
-def set_secret_impl(
-    name: str,
-    value: str,
-    *,
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    project, mem_store = build_runtime_context(cwd=cwd, environ=environ)
-    vault = SecretsStore(mem_store.storage_root, project.project_id)
-    try:
-        vault.set(name, value)
-    except MasterKeyUnavailable as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_unavailable",
-            setup_hint=str(exc),
-        )
-    except VaultDecryptError as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_mismatch",
-            setup_hint=str(exc),
-        )
-    except Exception as exc:  # backstop: never an empty, opaque MCP error again
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="vault_error",
-            setup_hint=_vault_error_hint(exc),
-        )
-    AuditLog(vault.secrets_dir).record("set", name)
-    return build_set_secret_payload(name=name, project_id=project.project_id)
-
-
-def get_secret_impl(
-    name: str,
-    *,
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    project, mem_store = build_runtime_context(cwd=cwd, environ=environ)
-    vault = SecretsStore(mem_store.storage_root, project.project_id)
-    try:
-        value = vault.get(name)
-    except MasterKeyUnavailable as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_unavailable",
-            setup_hint=str(exc),
-        )
-    except VaultDecryptError as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_mismatch",
-            setup_hint=str(exc),
-        )
-    except Exception as exc:  # backstop: never an empty, opaque MCP error again
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="vault_error",
-            setup_hint=_vault_error_hint(exc),
-        )
-    if vault.secrets_dir.is_dir():
-        AuditLog(vault.secrets_dir).record("get", name)
-    if value is None:
-        return build_get_secret_missing_payload(
-            name=name, project_id=project.project_id
-        )
-    return build_get_secret_payload(
-        name=name, project_id=project.project_id, secret_value=value
-    )
-
-
-def list_secrets_impl(
-    *,
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    project, mem_store = build_runtime_context(cwd=cwd, environ=environ)
-    vault = SecretsStore(mem_store.storage_root, project.project_id)
-    try:
-        names = vault.list_names()
-    except MasterKeyUnavailable as exc:
-        return build_secret_error_payload(
-            name="*",
-            project_id=project.project_id,
-            code="master_key_unavailable",
-            setup_hint=str(exc),
-        )
-    except VaultDecryptError as exc:
-        return build_secret_error_payload(
-            name="*",
-            project_id=project.project_id,
-            code="master_key_mismatch",
-            setup_hint=str(exc),
-        )
-    except Exception as exc:  # backstop: never an empty, opaque MCP error again
-        return build_secret_error_payload(
-            name="*",
-            project_id=project.project_id,
-            code="vault_error",
-            setup_hint=_vault_error_hint(exc),
-        )
-    if vault.secrets_dir.is_dir():
-        AuditLog(vault.secrets_dir).record("list", "*")
-    return build_list_secrets_payload(
-        names=names, project_id=project.project_id
-    )
-
-
-def delete_secret_impl(
-    name: str,
-    *,
-    cwd: Path | str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    project, mem_store = build_runtime_context(cwd=cwd, environ=environ)
-    vault = SecretsStore(mem_store.storage_root, project.project_id)
-    try:
-        deleted = vault.delete(name)
-    except MasterKeyUnavailable as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_unavailable",
-            setup_hint=str(exc),
-        )
-    except VaultDecryptError as exc:
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="master_key_mismatch",
-            setup_hint=str(exc),
-        )
-    except Exception as exc:  # backstop: never an empty, opaque MCP error again
-        return build_secret_error_payload(
-            name=name,
-            project_id=project.project_id,
-            code="vault_error",
-            setup_hint=_vault_error_hint(exc),
-        )
-    if vault.secrets_dir.is_dir():
-        AuditLog(vault.secrets_dir).record("delete", name)
-    return build_delete_secret_payload(
-        name=name, project_id=project.project_id, deleted=deleted
-    )
 
 
 def collect_storage_stats(store: MemoryStore) -> dict[str, Any]:
@@ -2755,10 +2529,13 @@ __all__ = [
     "build_server",
     "collect_index_status",
     "collect_storage_stats",
+    "delete_secret_impl",
     "deprecate_note_impl",
+    "get_secret_impl",
     "hydrate_impl",
     "index_paths_impl",
     "lint_knowledge_base_impl",
+    "list_secrets_impl",
     "lock_keys_for",
     "make_local_dispatcher",
     "make_proxy_dispatcher",
@@ -2769,4 +2546,5 @@ __all__ = [
     "self_test_impl",
     "semantic_search_impl",
     "server_info_impl",
+    "set_secret_impl",
 ]

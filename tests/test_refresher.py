@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from turbo_memory_mcp import index_sync, server
+from turbo_memory_mcp import index_sync, retrieval_index, server
 from turbo_memory_mcp.locks import ScopeLocks, project_lock_key
 from turbo_memory_mcp.refresher import IndexRefresher, RefreshProgress
 
@@ -75,7 +75,7 @@ def test_search_skips_inline_refresh_while_background_job_runs(tmp_path: Path) -
     with (
         patch.object(server.DEFAULT_REFRESHER, "is_active", return_value=True),
         patch.object(server.DEFAULT_REFRESHER, "status", return_value=status),
-        patch.object(server, "index_paths_with_sync_plan", side_effect=AssertionError("inline refresh")),
+        patch.object(index_sync, "index_paths_with_sync_plan", side_effect=AssertionError("inline refresh")),
     ):
         payload = server.semantic_search_impl("body", cwd=project_root, environ=env)
 
@@ -216,7 +216,7 @@ def test_status_reports_the_scheduling_progress() -> None:
 
 def _mirror_content(project_root: Path, env: dict[str, str], source_path: str) -> list[str]:
     _, store = server.build_runtime_context(cwd=project_root, environ=env)
-    table = server.RetrievalIndex(store)._open_scope_table("project")
+    table = retrieval_index.RetrievalIndex(store)._open_scope_table("project")
     if table is None:
         return []
     return [
@@ -235,7 +235,7 @@ def test_inline_refresh_embeds_at_most_the_row_budget_of_one_huge_file(tmp_path:
     huge = project_root / "docs" / "huge.md"
     huge.write_text("".join(f"## Section {index}\n\nBody {index}.\n\n" for index in range(200)), encoding="utf-8")
     embedded: list[int] = []
-    real_write = server.RetrievalIndex._write_chunk
+    real_write = retrieval_index.RetrievalIndex._write_chunk
 
     def spy(self: Any, scope: str, rows: list[dict[str, Any]], **kwargs: Any) -> Any:
         # Only what the search itself embeds: the background worker it starts
@@ -244,7 +244,7 @@ def test_inline_refresh_embeds_at_most_the_row_budget_of_one_huge_file(tmp_path:
             embedded.append(len(rows))
         return real_write(self, scope, rows, **kwargs)
 
-    with patch.object(server.RetrievalIndex, "_write_chunk", autospec=True, side_effect=spy):
+    with patch.object(retrieval_index.RetrievalIndex, "_write_chunk", autospec=True, side_effect=spy):
         payload = server.semantic_search_impl("section", cwd=project_root, environ=env)
 
     assert sum(embedded) <= 40
