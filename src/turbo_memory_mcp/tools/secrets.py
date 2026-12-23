@@ -14,9 +14,7 @@ from ..contracts import (
     build_secret_error_payload,
     build_set_secret_payload,
 )
-from ..dispatch_common import (
-    build_runtime_context,
-)
+from ..dispatch_common import build_runtime_context
 from ..secrets import (
     AuditLog,
     MasterKeyUnavailable,

@@ -6,12 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..dispatch_common import (
-    build_runtime_context,
-)
-from ..index_sync import (
-    _apply_project_index_sync_plan,
-)
+from ..dispatch_common import build_runtime_context
+from ..index_sync import _apply_project_index_sync_plan
 from ..ingestion import index_paths_with_sync_plan
 from ..knowledge_lint import lint_knowledge_base
 

@@ -9,7 +9,7 @@ through a long-running primary daemon (Phase 9 round-1 audit catch).
 
 from __future__ import annotations
 
-from turbo_memory_mcp.server import _FORWARDED_ENV_KEYS
+from turbo_memory_mcp.dispatcher import _FORWARDED_ENV_KEYS
 
 
 def test_secrets_passphrase_is_in_forwarded_env_keys():

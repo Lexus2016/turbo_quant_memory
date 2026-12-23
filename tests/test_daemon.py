@@ -642,7 +642,7 @@ def test_local_dispatcher_contention_error_names_the_holding_tool(
     is undiagnosable in the field.
     """
 
-    from turbo_memory_mcp import server
+    from turbo_memory_mcp import dispatcher, server
 
     entered = threading.Event()
     release = threading.Event()
@@ -676,7 +676,7 @@ def test_local_dispatcher_contention_error_names_the_holding_tool(
 
     # Holder slot is handed back, so a later contention does not blame a
     # finished call.
-    assert server._DISPATCH_HOLDER["tool"] is None
+    assert dispatcher._DISPATCH_HOLDER["tool"] is None
 
 
 def test_dispatch_lock_timeout_reads_env_override() -> None:

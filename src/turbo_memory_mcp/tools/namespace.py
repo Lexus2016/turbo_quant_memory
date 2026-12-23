@@ -30,9 +30,7 @@ from ..project_catalog import (
 from ..project_catalog import (
     list_projects as list_catalog_projects,
 )
-from ..project_catalog import (
-    resolve_folder,
-)
+from ..project_catalog import resolve_folder
 from ..project_catalog import (
     set_project_labels as update_project_labels,
 )

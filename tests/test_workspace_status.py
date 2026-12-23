@@ -640,7 +640,7 @@ def test_describe_reports_a_lone_session_as_live_however_old_its_row_is(
 
 
 def test_server_instructions_state_the_idle_threshold_from_the_constant() -> None:
-    from turbo_memory_mcp.server import _WORKSPACE_INSTRUCTIONS
+    from turbo_memory_mcp.mcp_app import _WORKSPACE_INSTRUCTIONS
 
     assert f"{int(PEER_IDLE_AFTER_S // 60)}+ minutes" in _WORKSPACE_INSTRUCTIONS
     assert "for a long time" not in _WORKSPACE_INSTRUCTIONS

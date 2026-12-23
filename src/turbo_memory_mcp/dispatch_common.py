@@ -7,9 +7,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .daemon import (
-    _startup_log,
-)
+from .daemon import _startup_log
 from .identity import (
     ProjectIdentity,
     resolve_project_identity,

@@ -8,9 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .dispatch_common import (
-    build_runtime_context,
-)
+from .dispatch_common import build_runtime_context
 from .ingestion import assess_project_index_freshness, index_paths_with_sync_plan
 from .locks import DEFAULT_SCOPE_LOCKS
 from .refresher import IndexRefresher, RefreshProgress

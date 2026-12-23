@@ -7,9 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..contracts import (
-    DEFAULT_QUERY_MODE,
-)
+from ..contracts import DEFAULT_QUERY_MODE
 from ..dispatch_common import (
     _resolve_dispatch_lock_timeout,
     build_runtime_context,

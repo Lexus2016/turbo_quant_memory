@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from turbo_memory_mcp import server
+from turbo_memory_mcp import dispatcher, server
 from turbo_memory_mcp.locks import GLOBAL_LOCK_KEY, DispatchBusy, ScopeLocks, project_lock_key
 
 
@@ -173,7 +173,7 @@ def test_unresolvable_project_still_reaches_the_handler(
         raise OSError("identity lookup failed")
 
     monkeypatch.setitem(server.TOOL_HANDLERS, "health", _boom)
-    monkeypatch.setattr(server, "resolve_project_identity", _identity_fails)
+    monkeypatch.setattr(dispatcher, "resolve_project_identity", _identity_fails)
     dispatch = server.make_local_dispatcher(scope_locks=ScopeLocks(), dispatch_lock_timeout=0.2)
 
     with pytest.raises(FileNotFoundError, match="handler's own error"):

@@ -491,7 +491,7 @@ def test_describe_never_reports_ok_alongside_a_read_failure(
 def test_fallback_journal_block_has_the_runtime_journal_keys(
     env: dict[str, str], runtimes: list[WorkspaceRuntime], repo: Path
 ) -> None:
-    from turbo_memory_mcp.server import _fallback_workspace_block
+    from turbo_memory_mcp.tools.workspace import _fallback_workspace_block
 
     runtime = _start(runtimes, repo, env)
 
