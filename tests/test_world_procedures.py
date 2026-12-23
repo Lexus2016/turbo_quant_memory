@@ -17,7 +17,7 @@ from world_helpers import World, world_fixture  # noqa: F401
 from turbo_memory_mcp import mcp_world, procedure_cli
 from turbo_memory_mcp.cli import main
 from turbo_memory_mcp.world import runner
-from turbo_memory_mcp.world.schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES
+from turbo_memory_mcp.world.schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES, estimate_tokens
 from turbo_memory_mcp.world.store import sha256_hex
 
 DOUBLE = "import json, sys\nvalue = json.load(sys.stdin)\nprint(json.dumps({'result': value['n'] * 2}))\n"
@@ -108,7 +108,7 @@ def test_one_changed_byte_blocks_the_run_until_a_new_test(shell: Shell) -> None:
 
     code, _ = shell("test", "double")  # the edit became version 2, and its result is wrong
     assert code == 1 and shell.status() == "draft"
-    element = shell.world("get_world_element", id="double")["element"]
+    element = shell.world("get_world_element", id="double", full=True)["element"]
     assert element["version"] == 2 and "* 3" in element["code"]
 
 
@@ -816,4 +816,53 @@ def test_a_lost_code_file_is_reported(shell: Shell) -> None:
     saved = shell.save()
     shell.world.store.code_path(saved["procedure_id"], 1).unlink()
     assert shell("run", "double", "--input", '{"n": 1}')[1]["code"] == "model_damaged"
-    assert shell.world("get_world_element", id="double")["code"] == "model_damaged"
+    assert shell.world("get_world_element", id="double", full=True)["code"] == "model_damaged"
+
+
+def test_a_saved_procedure_is_changed_by_its_difference(shell: Shell) -> None:
+    world = shell.world
+    shell.save(timeout_s=30)
+    shell("test", "double")
+    evidence = [f"episode:{world.reviewed('it must be tripled')}"]
+
+    def change(version: int, **parts: Any) -> dict[str, Any]:
+        manifest = {"key": "double", "expected_version": version, "evidence": evidence, **parts.pop("manifest", {})}
+        return world("save_procedure", manifest=manifest, **parts)
+
+    for bad in ([{"old": "absent", "new": ""}], [{"old": "n", "new": "m"}], [{"old": "", "new": "x"}], "text", [{"old": 1, "new": 2}]):
+        assert change(1, edits=bad)["code"] == "invalid_schema"
+    assert change(1, edits=[], code=DOUBLE)["code"] == "invalid_schema"
+    saved = change(1, edits=[{"old": "* 2", "new": "* 3"}], manifest={"goal": "triple"},
+                   tests=[{"input": {"n": 2}, "expected_output": {"result": 6}}],
+                   add_tests=[{"input": {"n": 3}, "expected_output": {"result": 9}}])
+    assert saved["version"] == 2
+    code, report = shell("test", "double")
+    assert code == 0 and len(report["tests"]) == 2
+    element = world("get_world_element", id="double", full=True)["element"]
+    assert element["content"]["goal"] == "triple" and element["content"]["timeout_s"] == 30 and "* 3" in element["code"]
+    assert change(1, edits=[{"old": "* 3", "new": "* 4"}])["code"] == "version_conflict"
+    fresh = world("save_procedure", manifest=_manifest(key="new", evidence=evidence), edits=[{"old": "a", "new": "b"}])
+    assert fresh["code"] == "invalid_schema"
+
+
+def test_a_new_version_starts_its_own_record(shell: Shell) -> None:
+    shell.save(tests=[{"input": {"n": 2}, "expected_output": {"result": 5}}])
+    shell("test", "double")
+    shell.save(expected_version=1)
+    element = shell.world("get_world_element", id="double")["element"]
+    assert element["runs"] == {"ok": 0, "failed": 0, "unavailable": 0} and element["contradictions"] == 0
+    assert "import json" not in json.dumps(element)  # the source is not carried through a session that only runs it
+
+
+def test_a_crowded_brief_puts_rules_that_a_procedure_applies_last(shell: Shell) -> None:
+    world = shell.world
+    keys = [f"applied-{number}" for number in range(8)]
+    for key in keys:
+        world.rule(key, then="do something quite specific and rather long to say " * 2)
+    world.rule("by-hand", then="ask the editor by hand")
+    shell.save(rule_keys=keys)
+    shell("test", "double")
+    brief = world.session("s2")("start_task", goal="double a number", budget_tokens=500)["brief"]
+    assert "ask the editor by hand" in brief
+    assert "NOT SHOWN, the procedures above apply them" in brief and f"APPLIES {', '.join(keys)}" in brief
+    assert estimate_tokens(brief) <= 500

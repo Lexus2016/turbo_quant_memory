@@ -360,7 +360,8 @@ def update_world_model_impl(
 
 
 def save_procedure_impl(
-    manifest: Mapping[str, Any], code: str, tests: Sequence[Mapping[str, Any]], *,
+    manifest: Mapping[str, Any], code: str | None = None, tests: Sequence[Mapping[str, Any]] | None = None, *,
+    edits: Sequence[Mapping[str, str]] | None = None, add_tests: Sequence[Mapping[str, Any]] | None = None,
     context: Mapping[str, Any] = _NO_SESSION, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Store a new draft version of a procedure. Only `procedure test` can verify it."""
@@ -368,9 +369,9 @@ def save_procedure_impl(
     world = _world(cwd, environ)
 
     def action() -> dict[str, Any]:
-        ensure_no_secrets(world, [manifest, code, tests])
+        ensure_no_secrets(world, [manifest, code, tests, edits, add_tests])
         with world.lock():
-            batch, element_id = procedures.save(world, manifest, code, tests)
+            batch, element_id = procedures.save(world, manifest, code, tests, edits=edits, add_tests=add_tests)
             batch.commit()
             session = world.read_session(str(context["session"]))
             entry = batch.elements[element_id]
@@ -485,7 +486,7 @@ def _note_use(world: WorldStore, session_id: str, element_id: str) -> None:
 
 
 def get_world_element_impl(
-    id: str, *, version: int | None = None, context: Mapping[str, Any] = _NO_SESSION,
+    id: str, *, version: int | None = None, full: bool = False, context: Mapping[str, Any] = _NO_SESSION,
     cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     world = _world(cwd, environ)
@@ -498,8 +499,12 @@ def get_world_element_impl(
         element = {**world.element(element_id, entry, wanted), "history": entry["history"]}
         if entry["kind"] == KIND_PROCEDURE:
             shown = int(element["version"])
-            element["code"] = world.read_code(element_id, shown).decode("utf-8", errors="replace")
-            element["tests"] = world.read_tests(element_id, shown).decode("utf-8", errors="replace")
+            if full:
+                element["code"] = world.read_code(element_id, shown).decode("utf-8", errors="replace")
+                element["tests"] = world.read_tests(element_id, shown).decode("utf-8", errors="replace")
+            else:
+                # An agent that only wants to run it would carry the source through the rest of its session.
+                element["code"] = "left out; full=true shows code and tests, needed only to change them"
             element["run"] = f"{RUN_COMMAND} {entry['key']} --input input.json"
         _note_use(world, str(context["session"]), element_id)
         return {"element": element}
@@ -659,7 +664,8 @@ def _tool_update_world_model(kwargs: Mapping[str, Any], *, cwd: Any, environ: An
 
 def _tool_save_procedure(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
     return save_procedure_impl(
-        kwargs["manifest"], kwargs["code"], kwargs["tests"], context=_context(kwargs), cwd=cwd, environ=environ,
+        kwargs["manifest"], kwargs.get("code"), kwargs.get("tests"), edits=kwargs.get("edits"),
+        add_tests=kwargs.get("add_tests"), context=_context(kwargs), cwd=cwd, environ=environ,
     )
 
 
@@ -681,7 +687,7 @@ def _tool_procedure_record(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any)
 
 def _tool_get_world_element(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
     return get_world_element_impl(
-        kwargs["id"], version=kwargs.get("version"), context=_context(kwargs), cwd=cwd, environ=environ,
+        kwargs["id"], version=kwargs.get("version"), full=bool(kwargs.get("full", False)), context=_context(kwargs), cwd=cwd, environ=environ,
     )
 
 

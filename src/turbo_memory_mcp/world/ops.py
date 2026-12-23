@@ -137,8 +137,11 @@ class Batch:
         )
         entry.pop("merged_into", None)
         if kind == KIND_PROCEDURE:
-            entry.update(approval=None, consecutive_failures=0)
-            entry.setdefault("runs", dict.fromkeys(RUN_RESULTS, 0))
+            # The record of the previous code says nothing about this one.
+            entry.update(
+                approval=None, consecutive_failures=0, confirmations=0, contradictions=0,
+                runs=dict.fromkeys(RUN_RESULTS, 0),
+            )
         entry["history"] = [
             *entry["history"], {"version": version, "status": status, "at": moment, "reason": reason or op},
         ][-HISTORY_LIMIT:]

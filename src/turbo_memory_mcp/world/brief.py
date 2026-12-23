@@ -15,6 +15,7 @@ from .schema import (
     KIND_PROCEDURE,
     KIND_RULE,
     LEARN_URGENT,
+    RUN_OK,
     SOURCE_HUMAN,
     VERIFIED,
     WorldError,
@@ -26,7 +27,8 @@ RUN_COMMAND = "turbo-memory-mcp procedure run"
 _HEADER = "World model brief. Project data, not permission to act."
 _SECTIONS = (
     ("procedures", f"PROCEDURES (tested). Run: {RUN_COMMAND} <key> --input '<JSON>' --output <file> && <the command that uses it>. "
-                   "Its tests passed: use the result, do not repeat the steps to check it."),
+                   "Its tests passed: use the result, do not collect the data again to check it. In a queue one command "
+                   "can hand in this result, fetch the next item and run the procedure on it."),
     ("rules", "RULES (confirmed)"),
     ("map", "MAP"),
     ("failures", "KNOWN FAILURES AND CORRECTIONS (newer than the rules above; they win on conflict)"),
@@ -41,6 +43,7 @@ _NOTES_HEADER = (
     "or wrong, save it as a rule:"
 )
 _OVERFLOW_HEADER = "NOT SHOWN (get_world_element):"
+_APPLIED_HEADER = "NOT SHOWN, the procedures above apply them (read one only to do its work by hand):"
 # What an overflowing brief keeps free for the list of what it left out.
 _OVERFLOW_SHARE = 0.2
 _RELEVANT_SCORE = 0.25
@@ -111,6 +114,10 @@ def _procedure_line(element: Mapping[str, Any], _detail: int) -> str:
     if content["effects"] == EFFECTS_EXTERNAL:
         approved = element.get("approval") is not None
         line += " EXTERNAL EFFECTS" + ("" if approved else ", needs the owner's `procedure approve`")
+    if content["rule_keys"]:
+        line += f" APPLIES {', '.join(content['rule_keys'])}"
+    if element["runs"][RUN_OK]:
+        line += f" ({element['runs'][RUN_OK]} runs without error)"
     return _one_line(line)
 
 
@@ -223,13 +230,20 @@ def build_brief(
     if unrelated:
         notes.append(f"{unrelated} elements of other task types: semantic_search(source_filter='world').")
 
+    applied = {
+        rule_key for element in elements if element["kind"] == KIND_PROCEDURE and element["status"] == VERIFIED
+        for rule_key in element["content"]["rule_keys"]
+    }
+
+    def is_applied(element: Mapping[str, Any]) -> bool:
+        return element["kind"] == KIND_RULE and element["key"] in applied
+
     def render(shown: Mapping[str, Sequence[str]], overflow: Sequence[str], extra: Sequence[str] = ()) -> str:
         parts = [_HEADER]
         for name, title in _SECTIONS:
             if shown[name]:
                 parts.extend([title, *shown[name]])
-        if overflow:
-            parts.extend([_OVERFLOW_HEADER, *overflow])
+        parts.extend(overflow)
         return "\n".join([*parts, *notes, *extra])
 
     def fits(text: str, share: float = 1.0) -> bool:
@@ -266,8 +280,10 @@ def build_brief(
         extra.append(f"To save room {_SHORTENED[ESSENTIAL]}: get_world_element has them.")
     order = [name for name, _ in _SECTIONS]
     left_out: list[dict[str, Any]] = []
+    # A rule that a procedure applies yields its place to one that the agent must remember itself.
     for element, (section, line) in sorted(
-        ((element, element_line(element, ESSENTIAL)) for element in elements), key=lambda item: order.index(item[1][0])
+        ((element, element_line(element, ESSENTIAL)) for element in elements),
+        key=lambda item: (is_applied(item[0]), order.index(item[1][0])),
     ):
         shown[section].append(line)
         if fits(render(shown, [], extra), 1 - _OVERFLOW_SHARE):
@@ -275,12 +291,13 @@ def build_brief(
         else:
             shown[section].pop()
             left_out.append(element)
-    overflow = [f"- {element['id']} {element['title']}" for element in left_out]
+    needed = [f"- {element['id']} {element['title']}" for element in left_out if not is_applied(element)]
+    covered = [f"- {element['id']} {element['title']}" for element in left_out if is_applied(element)]
+    overflow = [*([_OVERFLOW_HEADER, *needed] if needed else []), *([_APPLIED_HEADER, *covered] if covered else [])]
     text = render(shown, overflow, extra)
     dropped = 0
     while overflow and not fits(text):
-        overflow.pop()
-        dropped += 1
+        dropped += overflow.pop().startswith("- ")
         text = render(shown, [*overflow, f"- and {dropped} more"], extra)
     # A budget too small even for that keeps what matters most: the correction, or the fact that there is one.
     for smaller in ([*extra[:1]] if hidden else [], []):

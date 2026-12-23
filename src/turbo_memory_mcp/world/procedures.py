@@ -94,16 +94,19 @@ def check_tests(tests: Any) -> list[dict[str, Any]]:
     return cases
 
 
-def save(world: WorldStore, manifest: Any, code: Any, tests: Any) -> tuple[Batch, str]:
+def save(
+    world: WorldStore, manifest: Any, code: Any, tests: Any, *, edits: Any = None, add_tests: Any = None,
+) -> tuple[Batch, str]:
     """Stage a new draft version. The caller holds the lock and commits the batch.
 
-    The code and test files are written before the batch commits; until then no
-    index entry refers to them.
+    With ``expected_version`` everything left out keeps its value, and ``edits``
+    change the stored code in place: resending a whole program to alter one
+    line would cost more than the procedure saves. The code and test files are
+    written before the batch commits; until then no index entry refers to them.
     """
 
     if not isinstance(manifest, Mapping):
         raise invalid("manifest must be an object")
-    source, cases = check_code(code), check_tests(tests)
     given = {name: value for name, value in manifest.items() if name not in _MANIFEST_EXTRAS}
     if any(name in given for name in _COMPUTED):
         raise invalid(f"{' and '.join(_COMPUTED)} are computed by the server; leave them out")
@@ -115,10 +118,24 @@ def save(world: WorldStore, manifest: Any, code: Any, tests: Any) -> tuple[Batch
     expected = manifest.get("expected_version")
     if expected is None:
         ensure_key_is_free(batch, KIND_PROCEDURE, key)
+        if edits is not None or add_tests is not None:
+            raise invalid("edits and add_tests change a saved procedure", "Pass expected_version, or code and tests.")
     elif entry is None or entry["status"] == RETIRED:
         raise WorldError(ERR_NOT_FOUND, f"no active procedure {key!r} to update", "Leave expected_version out.")
     elif expected != entry["version"] or isinstance(expected, bool):
         raise version_conflict(batch, element_id, expected)
+    else:
+        given = {**batch.content_of(element_id), **given}
+        if code is None:
+            code = _edited(world.read_code(element_id, expected).decode("utf-8", errors="replace"), edits)
+        elif edits is not None:
+            raise invalid("pass either code or edits, not both")
+        if tests is None:
+            tests = json.loads(world.read_tests(element_id, expected))
+        if add_tests is not None:
+            tests = [*check_tests(tests), *check_tests(add_tests)]
+    source, cases = check_code(code), check_tests(tests)
+    ensure_no_secrets(world, [source, cases])  # an edit can complete a secret that its parts did not show
     content = validate_content(
         KIND_PROCEDURE,
         {**given, "code_sha256": sha256_hex(source.encode("utf-8")),
@@ -127,6 +144,28 @@ def save(world: WorldStore, manifest: Any, code: Any, tests: Any) -> tuple[Batch
     _check_cases_fit(content, cases)
     _stage(world, batch, key, content, evidence, source, cases, op="create" if expected is None else "revise")
     return batch, element_id
+
+
+def _edited(source: str, edits: Any) -> str:
+    """Apply ``[{old, new}]`` in order; each ``old`` must occur exactly once, or the wrong place could change."""
+
+    if edits is None:
+        return source
+    if isinstance(edits, (str, Mapping)) or not isinstance(edits, Sequence):
+        raise invalid("edits must be a list of {old, new}")
+    for position, edit in enumerate(edits):
+        if not isinstance(edit, Mapping) or set(edit) != {"old", "new"} or not all(
+            isinstance(part, str) for part in edit.values()
+        ):
+            raise invalid(f"edits[{position}] must have old and new, both strings")
+        found = source.count(edit["old"]) if edit["old"] else 0
+        if found != 1:
+            raise invalid(
+                f"edits[{position}].old occurs {found} times in the code, not once",
+                "Quote more of the surrounding code. get_world_element(id, full=true) shows it.",
+            )
+        source = source.replace(edit["old"], edit["new"])
+    return source
 
 
 def _check_cases_fit(content: Mapping[str, Any], cases: Sequence[Mapping[str, Any]]) -> None:

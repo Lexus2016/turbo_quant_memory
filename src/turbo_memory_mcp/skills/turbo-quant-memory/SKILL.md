@@ -157,8 +157,10 @@ Applies when the tools `start_task` and `update_world_model` are present. The pr
 
 **What to save**
 
+- Write only what holds now. The server keeps the history; "it used to be 18:00" in an active rule misleads the next reader.
 - One fact per rule, with the reason and a way to check it. Save only what will hold next time, not the story of this task.
 - `revise` (with `expected_version`) or `merge` first; `create` only when nothing covers the fact. On `duplicate_key` or `version_conflict` the answer contains the current element: apply your change to it and resend the whole batch, because nothing was applied.
+- To change a saved procedure send only the difference: `save_procedure({key, expected_version, evidence}, edits=[{old, new}], add_tests=[…])`.
 - A change that starts on a date ("from 23 August the rate is 8.5%"): `revise` with `effective_from`. The server keeps the old text for work dated earlier. Pick the variant by the date of the item, not by today.
 - `contradict` or `revise` a rule as soon as a verdict shows it is wrong. Do not leave two rules for one case.
 - `notes_to_learn` in an answer holds earlier notes about the work you just finished: turn what still holds into rules with `evidence: ["note:<id>"]`, merge repeats, skip the rest.

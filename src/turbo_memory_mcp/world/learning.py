@@ -190,8 +190,8 @@ def procedure_request(world: WorldStore, session: dict[str, Any], task_type: str
         subject = f"draft:{','.join(drafts)}"
         request = (
             f"Procedure {', '.join(drafts)} does this work but cannot run until its tests pass. Before this task: read it "
-            "with get_world_element, bring its code and tests in line with the current rules "
-            "(save_procedure with expected_version), then `turbo-memory-mcp procedure test <key>`."
+            "with get_world_element(full=true), bring its code and tests in line with the current rules "
+            "(save_procedure with expected_version, edits, add_tests), then `turbo-memory-mcp procedure test <key>`."
         )
     else:
         work = next((item for item in repeated_work(world) if item["task_type"] == task_type), None)
