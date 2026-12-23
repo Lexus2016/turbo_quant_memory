@@ -12,6 +12,8 @@ from .brief import build_brief, rank, unlearned_corrections
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
+    DEGRADED,
+    DRAFT,
     KIND_PROCEDURE,
     LEARN_DONE,
     LEARN_ROUTINE,
@@ -21,6 +23,7 @@ from .schema import (
     LEARNING_MAX_TOKENS,
     LEARNING_MIN_CALL_GAP,
     OUTCOME_SUCCESS,
+    PROCEDURE_ASKS,
     REPEATS_FOR_PROCEDURE,
     RETIRED,
     WorldError,
@@ -44,12 +47,9 @@ _ASK = (
     "If nothing is worth keeping, pass ops=[]."
 )
 _PROCEDURE_HINT = (
-    "You have now done this work by hand several times with the same rules. If more of it is coming, write it down as a "
-    "program BEFORE the next item: every later item, in this session and in every other, then costs one command instead "
-    "of several steps, and no rule is forgotten. Call save_procedure(manifest, code, tests): code that performs all the "
-    "mechanical steps itself (it may run the same project commands you ran, through subprocess) and prints the finished "
-    "result; rule_keys of the rules it applies; tests from items already accepted. Then run "
-    "`turbo-memory-mcp procedure test <key>`."
+    "Write it down as a program with save_procedure(manifest, code, tests): code that performs all the mechanical steps "
+    "itself (it may run the same project commands you ran, through subprocess) and prints the finished result; rule_keys "
+    "of the rules it applies; tests from items already accepted. Then `turbo-memory-mcp procedure test <key>`."
 )
 _NUMBER_RE = re.compile(r"\d+")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
@@ -161,11 +161,42 @@ def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
     return candidates
 
 
-def _offer_is_due(times: int) -> bool:
-    """Offer at 3 successes, then at 6, 12, 24: an agent that saw no use in it is not asked every time."""
+def procedure_request(world: WorldStore, session: dict[str, Any], task_type: str) -> str | None:
+    """What to do about a procedure before starting one more task of this kind, or None.
 
-    quotient, rest = divmod(times, REPEATS_FOR_PROCEDURE)
-    return rest == 0 and quotient & (quotient - 1) == 0
+    It belongs to the start of a task: that is when the agent decides how to do
+    the work. Asked at most PROCEDURE_ASKS times per session, so an agent that
+    judged the work unfit for a program is left alone. Changes ``session``.
+    """
+
+    if not task_type:
+        return None
+    asked = session.setdefault("procedure_asked", {})
+    drafts = sorted(
+        entry["key"] for entry in world.read_index().values()
+        if entry["kind"] == KIND_PROCEDURE and entry["status"] in {DRAFT, DEGRADED} and task_type in entry["task_types"]
+    )
+    if drafts:
+        subject = f"draft:{','.join(drafts)}"
+        request = (
+            f"Procedure {', '.join(drafts)} does this work but cannot run until its tests pass. Before this task: read it "
+            "with get_world_element, bring its code and tests in line with the current rules "
+            "(save_procedure with expected_version), then `turbo-memory-mcp procedure test <key>`."
+        )
+    else:
+        work = next((item for item in repeated_work(world) if item["task_type"] == task_type), None)
+        if work is None:
+            return None
+        subject = f"new:{task_type}"
+        request = (
+            f"{work['times']} tasks of this type were done by hand and accepted. Before you do one more by hand: {work['hint']} "
+            "Then do this task with `turbo-memory-mcp procedure run <key>`. Skip this only if the steps need judgement "
+            "that code cannot make."
+        )
+    if int(asked.get(subject, 0)) >= PROCEDURE_ASKS:
+        return None
+    asked[subject] = int(asked.get(subject, 0)) + 1
+    return request
 
 
 def relevance_scores(world: WorldStore, goal: str) -> dict[str, float]:
@@ -245,7 +276,7 @@ def attach(
             if facts:
                 block.update(episode_id=episode["id"], brief=text)
         if learning and carries and tool in (TASK_TOOLS | REMINDER_TOOLS):
-            _add_reminders(world, queue, session, tool, block)
+            _add_reminder(world, queue, session, block)
         world.write_queue(queue)
         world.write_session(session)
     if not block:
@@ -255,18 +286,15 @@ def attach(
     return {**result, "learning": block}
 
 
-def _add_reminders(
-    world: WorldStore, queue: Mapping[str, Mapping[str, Any]], session: dict[str, Any], tool: str, block: dict[str, Any]
+def _add_reminder(
+    world: WorldStore, queue: Mapping[str, Mapping[str, Any]], session: dict[str, Any], block: dict[str, Any]
 ) -> None:
-    if reminder_allowed(session):
-        due = due_block(world, queue)
-        if due is not None:
-            block["learning_due"] = due
-            session["due_at_call"] = session["calls"]
-    if tool == "finish_task":
-        offers = [item for item in repeated_work(world) if _offer_is_due(item["times"])]
-        if offers:
-            block["procedure_candidates"] = offers[:1]
+    if not reminder_allowed(session):
+        return
+    due = due_block(world, queue)
+    if due is not None:
+        block["learning_due"] = due
+        session["due_at_call"] = session["calls"]
 
 
 def _safe_goal(text: Any) -> str:
@@ -349,6 +377,7 @@ __all__ = [
     "is_due",
     "mark_learned",
     "pending_episodes",
+    "procedure_request",
     "purge_is_due",
     "relevance_scores",
     "reminder_allowed",

@@ -448,19 +448,25 @@ def test_repeated_successful_steps_are_offered_as_a_procedure(world: World) -> N
     assert candidates[0]["times"] == 3 and candidates[0]["task_type"] == "publishing"
 
 
-def test_three_checked_successes_of_one_kind_offer_a_procedure_with_growing_pauses(world: World) -> None:
-    offered = []
-    for number in range(1, 13):
-        world("start_task", goal=f"package {number}", task_type="publishing")
-        done = world("finish_task", outcome="success", outcome_source="check", feedback="accepted")
-        if "procedure_candidates" in done.get("learning", {}):
-            offered.append(number)
-    assert offered == [3, 6, 12]
-    for number in range(3):
-        world("start_task", goal=f"note {number}", task_type="notes")
-        last = world("finish_task", outcome="success", outcome_source="agent")
-    assert all(item["task_type"] != "notes" for item in world("consolidation_queue")["procedure_candidates"])
-    assert last["status"] == "ok"
+def test_repeated_accepted_work_asks_for_a_procedure_at_the_start_of_the_next_task(world: World) -> None:
+    asked = []
+    for number in range(1, 10):
+        started = world("start_task", goal=f"package {number}", task_type="publishing")
+        if "do_first" in started:
+            asked.append(number)
+            assert "save_procedure" in started["do_first"]
+        world("finish_task", outcome="success", outcome_source="check", feedback="accepted")
+    assert asked == [4, 5]  # after three accepted tasks, and no more than twice in one session
+    fresh = world.session("s2")
+    assert "do_first" not in fresh("start_task", goal="x", task_type="billing")
+    assert "do_first" not in world.session("s3", learning=False)("start_task", goal="x", task_type="publishing")
+    assert "do_first" in world.session("s4")("start_task", goal="x", task_type="publishing")
+
+
+def test_work_only_the_agent_judged_asks_for_no_procedure(world: World) -> None:
+    for number in range(5):
+        assert "do_first" not in world("start_task", goal=f"note {number}", task_type="notes")
+        world("finish_task", outcome="success", outcome_source="agent")
 
 
 def test_search_finds_world_elements_with_their_state(world: World) -> None:

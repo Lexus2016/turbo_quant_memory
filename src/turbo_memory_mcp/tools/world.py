@@ -34,6 +34,7 @@ from ..world.learning import (
     due_block,
     mark_learned,
     pending_episodes,
+    procedure_request,
     purge_is_due,
     render_block,
     repeated_work,
@@ -149,10 +150,12 @@ def start_task_impl(
             brief, facts = compose_brief(
                 world, queue, session, goal=text, task_type=kind, budget_tokens=budget, full=bool(full),
             )
+            first = procedure_request(world, session, kind) if context.get("learning", True) else None
             world.write_episode(episode)
             world.write_queue(queue)
             world.write_session(session)
-        return {"episode_id": episode["id"], "brief": brief, "facts": facts}
+        answer = {"episode_id": episode["id"], "brief": brief, "facts": facts}
+        return answer if first is None else {"do_first": first, **answer}
 
     result = _answer(action)
     if not hook:

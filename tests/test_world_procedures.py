@@ -499,3 +499,16 @@ def test_the_owner_reviews_rolls_back_and_retires(shell: Shell, capsys: pytest.C
     assert run("retire", "slot")[0] == 0
     assert run("list")[1]["elements"] == [] and len(run("list", "--all")[1]["elements"]) == 1
     assert run("status")[1]["elements"] == {"rule": {"retired": 1}}
+
+
+def test_a_procedure_that_fell_back_to_draft_is_asked_for_again(shell: Shell) -> None:
+    world = shell.world
+    world.rule()
+    done = [world.reviewed("accepted", source="check", outcome="success", task_type="doubling") for _ in range(3)]
+    shell.save(rule_keys=["slot"], evidence=[f"episode:{done[0]}"])
+    shell("test", "double")
+    assert "do_first" not in world.session("s2")("start_task", goal="x", task_type="doubling")
+    world("update_world_model", episode_ids=[world.reviewed("moved")],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
+    first = world.session("s3")("start_task", goal="x", task_type="doubling")["do_first"]
+    assert "double" in first and "expected_version" in first
