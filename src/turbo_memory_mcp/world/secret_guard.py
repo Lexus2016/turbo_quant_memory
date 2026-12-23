@@ -9,6 +9,7 @@ import re
 import textwrap
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from html.entities import html5
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus, unquote
 
@@ -222,7 +223,7 @@ def _fields(text: str, depth: int) -> list[_Field]:
             if longer is None:
                 continue
             line = longer.group().strip()
-            following = [more.start() for more in _MORE_PAIRS_RE.finditer(line)]
+            following = [more.start() for more in islice(_MORE_PAIRS_RE.finditer(line), _MOST_PAIRS + 1)]
             readings.add(_COMMENT_RE.sub("", line[:following[0]] if following else line).strip())
             if len(following) <= _MOST_PAIRS and (_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name)):
                 # What looks like more pairs or a comment may belong to the password too. Not to be split again.
