@@ -229,7 +229,7 @@ def _attempt(
     """
 
     from .world import runner
-    from .world.secret_guard import masked_answer, secret_parts, vault_values
+    from .world.secret_guard import mask, masked_answer, secret_parts, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -263,17 +263,31 @@ def _attempt(
     if problem is not None:
         if output != decoded:
             problem = "details are hidden, because the output holds a secret"
-        return RUN_FAILED, f"the output does not fit output_schema: {problem}", output, outcome
+        return RUN_FAILED, f"the output does not fit output_schema: {mask(problem, values)}", output, outcome
     problem = _unmet(content["postconditions"], given=given, produced=decoded)
     if problem is not None:
         return RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
     if case is not None:
         expected = case["expected_output"]
-        # A test may name the real answer, saved before its value became a secret, or the masked one.
-        if not _same_json(decoded, expected) and not _same_json(output, expected):
+        if not _same_json(output, expected) and not _as_expected(decoded, expected, values):
             shown = masked_answer(json.dumps(expected), values)[1]
             return RUN_FAILED, f"expected {_short_json(shown)}, got {_short_json(output)}", output, outcome
     return RUN_OK, "", output, outcome
+
+
+def _as_expected(answer: Any, expected: Any, secrets: Sequence[str]) -> bool:
+    """Whether the real answer is the expected one, where a test may name a secret value as it is or masked.
+
+    Two masked texts are never compared: they could hide two different secrets.
+    """
+
+    from .world.secret_guard import mask_json
+
+    if isinstance(answer, Mapping) and isinstance(expected, Mapping) and answer.keys() == expected.keys():
+        return all(_as_expected(item, expected[name], secrets) for name, item in answer.items())
+    if isinstance(answer, list) and isinstance(expected, list) and len(answer) == len(expected):
+        return all(_as_expected(item, wanted, secrets) for item, wanted in zip(answer, expected, strict=True))
+    return _same_json(answer, expected) or _same_json(mask_json(answer, secrets), expected)
 
 
 def _short_json(value: Any) -> str:

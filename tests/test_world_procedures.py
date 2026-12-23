@@ -1507,6 +1507,11 @@ NESTED = [
     ({"tokens": {"prod": "gx7-made-up-Kq20vLm93Zt"}}, "gx7-made-up-Kq20vLm93Zt"),
     ({"apiKeys": ["first-key-0001", "gx7-made-up-Kq20vLm93Zt"]}, "gx7-made-up-Kq20vLm93Zt"),
     ({"password": 4829130577}, "4829130577"),
+    ({"api_keys": {"mail": "gx7-made-up-Kq20vLm93Zt"}}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"tokens": {"user": {"value": "gx7-made-up-Kq20vLm93Zt"}}}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"passwords": {"server": "gx7-made-up-Kq20vLm93Zt"}}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"role_id": "r-1", "secret_id": "gx7-made-up-Kq20vLm93Zt"}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"sessionId": "gx7-made-up-Kq20vLm93Zt"}, "gx7-made-up-Kq20vLm93Zt"),
     ([{"service": {"clientSecret": "gx7-made-up-Kq20vLm93Zt"}}], "gx7-made-up-Kq20vLm93Zt"),
 ]
 
@@ -1526,6 +1531,7 @@ def test_a_key_at_any_depth_of_a_json_secret_is_a_secret(
     texts = [capsys.readouterr().out, *(path.read_text(encoding="utf-8") for path in shell.world.store.root.rglob("*") if path.is_file())]
     assert "https://x.example/?k=***" in texts[0] and not any(part in text for text in texts)
     assert shell.world("start_task", goal=f"use {part}")["code"] == "secret_in_payload"
+    assert shell.world("start_task", goal="use " + "".join(f"%{ord(char):02X}" for char in part))["code"] == "secret_in_payload"
 
 
 @pytest.mark.parametrize("password", ["kTqvRzmWpLsX", "sunshine", "482913"])
@@ -1545,9 +1551,20 @@ def test_which_field_names_hold_a_secret() -> None:
     for name in ("key", "apiKey", "apikey", "API_KEY", "client_secret", "clientsecret", "accessToken", "passwd", "DB_PASSWORD", "tokens", "auth"):
         assert parts(**{name: value}) == [value], name
     for name in ("authDomain", "author", "authority", "public_key", "token_endpoint", "keyboard", "token_uri", "private_key_id",
-                 "monkey", "max_tokens", "expires_in", "projectId"):
+                 "monkey", "max_tokens", "expires_in", "projectId", "auth_db", "session_table", "token_type"):
         assert parts(**{name: value}) == [], name
     assert parts(tokens={"prod": value, "url": "https://x.example"}) == [value]
+    record = {"username": "svc-reports", "email": "robot-77@studio.example", "host": "db.example.com", "password": "sunshine"}
+    for holder in ("credentials", "auth", "secret"):
+        assert parts(**{holder: record}) == ["sunshine"], holder
+    assert parts(passwords={"server": "sunshine", "mail": "moonlight"}) and len(parts(passwords={"server": "sunshine", "mail": "moonlight"})) == 2
+    assert parts(credentials={"database": "orders", "region": "eu-west", "pass": "kTqv"}) == ["kTqv"]
+    assert parts(auth={"user": {"value": value}}, token_endpoint_auth_method="client_secret_basic", key_size=2048) == [value]
+    for holder in ("tokens", "credentials", "auth"):
+        assert parts(**{holder: {"mail": "kTqvRzmWpLsX"}}) == ["kTqvRzmWpLsX"], holder
+    assert parts(credentials={"host": "db-7.example.com", "username": "robot-77@studio.example"}, authorization=value) == [value]
+    assert parts(authSource="admin", session_timeout=3600, auth="basic", keyVersion=1234567) == []
+    assert parts(api_key="kTqvRzmWpLsX", pin_pass=4821) == ["4821", "kTqvRzmWpLsX"]
     assert secret_parts('{"password": "sunshine"}', declared=False) == []
 
 
@@ -1584,6 +1601,43 @@ def test_a_value_that_became_a_secret_later_does_not_fail_the_test(shell: Shell)
     shell.world("set_secret", name="SMTP_USER", value="robot@studio-77.example")
     code_, report = shell("test", "double")
     assert code_ == 1 and report["tests"][0]["detail"] == 'expected {"from": "***", "n": 1}, got {"from": "***", "n": 2}'
+
+
+def test_a_mask_in_an_expected_answer_excuses_only_itself(shell: Shell) -> None:
+    schema = {"type": "object", "properties": {"chat": {"type": "integer"}, "n": {"type": "integer"}}}
+    refused = shell.save(output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": {"chat": "***", "n": "text"}}])
+    assert refused["code"] == "invalid_schema"
+    assert shell.save(tests=[{"input": {"n": "***"}, "expected_output": {"result": 1}}])["code"] == "invalid_schema"
+    assert shell.save(output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": {"chat": "***", "n": 1}}])["status"] == "ok"
+
+
+def test_a_schema_that_names_a_later_secret_does_not_show_it(shell: Shell) -> None:
+    shell.save(code="print('\"other\"')\n", output_schema={"enum": ["gx7-made-up-Kq20vLm93Zt"]},
+               tests=[{"input": {"n": 1}, "expected_output": "gx7-made-up-Kq20vLm93Zt"}])
+    shell.world("set_secret", name="K", value="gx7-made-up-Kq20vLm93Zt")
+    code, report = shell("test", "double")
+    assert code == 1 and "***" in report["tests"][0]["detail"] and "gx7-made-up" not in json.dumps(report)
+
+
+def test_a_rewritten_key_file_in_base64_is_masked() -> None:
+    import base64
+
+    key = json.dumps({"private_key": "MIIEvQ-made-up-0123456789", "type": "account"}, indent=2)
+    for text in (key, json.dumps(json.loads(key))):
+        assert runner.mask(base64.b64encode(text.encode()).decode(), [key]) == "***"
+
+
+def test_a_test_may_mix_masked_and_real_values(shell: Shell) -> None:
+    for name, value in (("ONE", "robot@studio-77.example"), ("TWO", "robot@studio-88.example")):
+        Path(name).write_text(value, encoding="utf-8")
+    shell.world("set_secret", name="ONE", value="robot@studio-77.example")
+    code = "import json\nprint(json.dumps({'a': open('ONE').read(), 'b': [open('TWO').read(), 1]}))\n"
+    shell.save(code=code, output_schema={}, tests=[{"input": {"n": 1}, "expected_output": {"a": "***", "b": ["robot@studio-88.example", 1]}}])
+    assert shell("test", "double")[0] == 0
+    shell.world("set_secret", name="TWO", value="robot@studio-88.example")
+    assert shell("test", "double")[0] == 0 and shell.status() == "verified"
+    Path("TWO").write_text("robot@studio-77.example", encoding="utf-8")  # another secret, masked just the same
+    assert shell("test", "double")[0] == 1
 
 
 def test_a_secret_number_can_be_expected_as_a_mask(shell: Shell) -> None:
@@ -1703,8 +1757,11 @@ def test_an_escaped_secret_reaches_no_record(shell: Shell, capsys: pytest.Captur
             assert part not in stored and json.dumps(part)[1:-1] not in stored, path
 
 
-@pytest.mark.parametrize(("value", "searched"), [("1500.75", False), ("-100000", False), ("1,000,000", False), ("48213377", True)])
-def test_only_long_numbers_from_the_vault_are_looked_for(shell: Shell, value: str, searched: bool) -> None:
+@pytest.mark.parametrize(("value", "searched"), [
+    ("1500.75", False), ("-100000", False), ("1,000,000", False), ("48213377", True),
+    ("postgres", False), ("us-east-1", False), ("getUserDataById", False), ("PostgreSQL", False), ("kTqvRzmWpLsX", True),
+])
+def test_ordinary_words_and_short_numbers_from_the_vault_are_not_looked_for(shell: Shell, value: str, searched: bool) -> None:
     shell.world("set_secret", name="N", value=value)
     answer = shell.world("start_task", goal=f"pay {value} today")
     assert (answer.get("code") == "secret_in_payload") == searched

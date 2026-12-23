@@ -181,9 +181,9 @@ def _check_cases_fit(content: Mapping[str, Any], cases: Sequence[Mapping[str, An
 
     for case in cases:
         for part, schema in (("input", "input_schema"), ("expected_output", "output_schema")):
-            problem = schema_error(content[schema], case[part])
             # An answer that holds a secret can only be named masked, whatever type it really has.
-            if problem is not None and not (part == "expected_output" and MASK in json.dumps(case[part])):
+            problem = schema_error(content[schema], case[part], ignored=MASK if part == "expected_output" else None)
+            if problem is not None:
                 raise invalid(f"{case['name']}: {part} does not fit {schema}: {problem}")
 
 

@@ -19,23 +19,31 @@ if TYPE_CHECKING:
 MASK = "***"
 _MIN_FORM_CHARS = 4
 _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
-# One escaped character: \uXXXX (a pair beyond the basic plane), \u{X}, \UXXXXXXXX, \xXX and %XX (several for one
-# character in UTF-8), an octal code, a numeric or named HTML reference. Any other run of backslashes is a match too.
 _ESCAPE_LAYERS = 6
 _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
 # A field of a JSON secret is a secret itself when its name has one of these words: apiKey, client_secret, tokens.
 _NAME_WORDS_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
-_SECRET_WORDS = frozenset(
-    ["key", "token", "secret", "password", "passwd", "passphrase", "pass", "pwd", "credential", "auth", "private", "cookie", "session"]
+_PASSWORD_WORDS = frozenset(["password", "passwd", "passphrase", "pass", "pwd", "secret"])
+_SECRET_WORDS = _PASSWORD_WORDS | frozenset(
+    ["key", "token", "credential", "auth", "authorization", "bearer", "jwt", "private", "cookie", "session"]
 )
 _JOINED_NAME_RE = re.compile(r"(?:api|access|auth|secret|private|client|refresh|bearer|signing|encryption|master)(?:key|token|secret)")
 # ... unless the name says that it is about something else: token_uri, private_key_id, authDomain, max_tokens.
-_PUBLIC_ENDS = frozenset(
-    ["id", "url", "uri", "name", "user", "username", "email", "mail", "type", "host", "port", "domain", "endpoint", "server", "address", "region", "algorithm", "scope", "expiry", "expires", "in", "at", "count", "limit", "path", "file"]
-)
+_PUBLIC_ENDS = frozenset([
+    "id", "url", "uri", "name", "user", "username", "email", "mail", "type", "host", "port", "domain",
+    "endpoint", "server", "address", "region", "algorithm", "scope", "expiry", "expires", "in", "at", "count",
+    "limit", "path", "file", "source", "timeout", "ttl", "mode", "enabled", "version", "label", "prefix",
+    "length", "size", "method", "provider", "database", "db", "bucket", "project", "tenant", "cluster",
+    "schema", "table", "account", "org", "role", "zone",
+])
 _PUBLIC_STARTS = frozenset({"public", "max", "min", "num"})
+_ADDRESS_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^@\s?]*|[^@\s:/]+@[^@\s]+|(?:[a-z0-9-]+\.)+[a-z]{2,24}(?::\d+)?")
+# How secret a field is by its name: not at all; perhaps, the value decides; a key; keys by label; a password; passwords by label.
+_OPEN, _PERHAPS, _KEY, _KEYS, _PASSWORD, _PASSWORDS = range(6)
 _HEX = "[0-9a-fA-F]"
+# One escaped character: \uXXXX (a pair beyond the basic plane), \u{X}, \UXXXXXXXX, \xXX and %XX (several for one
+# character in UTF-8), an octal code, a numeric or named HTML reference. Any other run of backslashes is a match too.
 _ANY_ESCAPE_RE = re.compile(
     rf"\\+u([dD][89abAB]{_HEX}{{2}})\\+u([dD][c-fC-F]{_HEX}{{2}})"
     rf"|((?:\\+x|%)[c-dC-D]{_HEX}(?:\\+x|%)[89abAB]{_HEX}|(?:\\+x|%)[eE]{_HEX}(?:(?:\\+x|%)[89abAB]{_HEX}){{2}}"
@@ -124,27 +132,51 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
     """
 
     parts: list[str] = []
-    waiting: list[tuple[Any, bool]] = [(_json_of(value)[0], False)]
+    waiting: list[tuple[Any, int]] = [(_json_of(value)[0], _OPEN)]
     while waiting:
-        item, named = waiting.pop()
+        item, secrecy = waiting.pop()
         if isinstance(item, dict):
-            waiting.extend((part, _names_a_secret(name, inside=named)) for name, part in item.items())
+            waiting.extend((part, _secrecy(name, secrecy)) for name, part in item.items())
         elif isinstance(item, list):
-            waiting.extend((part, named) for part in item)
-        elif named and isinstance(item, (str, int, float)) and not isinstance(item, bool):
+            waiting.extend((part, secrecy) for part in item)
+        elif secrecy and isinstance(item, (str, int, float)) and not isinstance(item, bool):
             text = (item if isinstance(item, str) else json.dumps(item)).strip()
-            if len(text) >= (_MIN_FORM_CHARS if declared else _least_length(text)):
+            if secrecy < _PASSWORD and _ADDRESS_RE.fullmatch(text):
+                continue
+            least = _least_length(text)
+            if declared and secrecy >= _KEY:
+                least = _MIN_FORM_CHARS if secrecy >= _PASSWORD else _MIN_VAULT_CHARS
+            if len(text) >= least:
                 parts.append(text)
     return parts
 
 
-def _names_a_secret(name: str, *, inside: bool) -> bool:
+def _secrecy(name: str, inside: int) -> int:
+    """How secret a field is by its name and by what holds it.
+
+    Inside ``api_keys`` or ``tokens`` a name is the label of a key, even
+    ``mail``. Inside ``credentials`` or ``auth`` it may also be a user name.
+    """
+
     words = [word.lower() for word in _NAME_WORDS_RE.findall(name)]
-    if words and (words[-1] in _PUBLIC_ENDS or words[0] in _PUBLIC_STARTS):
-        return False
-    return inside or any(
-        word.removesuffix("s") in _SECRET_WORDS or word in _SECRET_WORDS or _JOINED_NAME_RE.match(word) for word in words
-    )
+    if not words or inside == _PASSWORDS:
+        return inside
+    if words[-2:] not in (["secret", "id"], ["session", "id"]) and (words[-1] in _PUBLIC_ENDS or words[0] in _PUBLIC_STARTS):
+        return min(inside, _PERHAPS)
+    last = words[-1]
+    if last in _PASSWORD_WORDS:
+        return _PASSWORD
+    if last.removesuffix("s") in _PASSWORD_WORDS:
+        return _PASSWORDS
+    if last != "credentials" and last not in _SECRET_WORDS and _is_secret_word(last.removesuffix("s")):
+        return _KEYS
+    if any(_is_secret_word(word) or _is_secret_word(word.removesuffix("s")) for word in words):
+        return _KEY
+    return inside if inside == _KEYS else min(inside, _PERHAPS)
+
+
+def _is_secret_word(word: str) -> bool:
+    return word in _SECRET_WORDS or _JOINED_NAME_RE.fullmatch(word) is not None
 
 
 def secret_forms(value: str) -> set[str]:
@@ -224,8 +256,9 @@ def plain_secrets(secrets: Iterable[str]) -> list[str]:
 
     views: set[str] = set()
     for value in {value.strip() for value in secrets} - {""}:
-        views.update(plain_view(text)[0] for text in (value, *_layouts(value)))
-        views.update(_encoded(value))
+        for text in (value, *_layouts(value)):
+            views.add(plain_view(text)[0])
+            views.update(_encoded(text))
     return sorted((view for view in views if len(view) >= _MIN_FORM_CHARS), key=len, reverse=True)
 
 
@@ -371,7 +404,9 @@ def vault_values(world: WorldStore) -> dict[str, list[str]]:
 
 def _least_length(value: str) -> int:
     if _WORDS_RE.fullmatch(value):
-        return _WORD_CHARS
+        # Words and camelCase names come in runs of three letters and more; kTqvRzmWpLsX does not.
+        runs = _NAME_WORDS_RE.findall(value)
+        return _MIN_VAULT_CHARS if len(runs) > 3 and sum(map(len, runs)) < 3 * len(runs) else _WORD_CHARS
     if _NUMBER_RE.fullmatch(value) and sum(char.isdigit() for char in value) < _MIN_DIGITS:
         return len(value) + 1
     return _MIN_VAULT_CHARS

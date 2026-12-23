@@ -338,7 +338,7 @@ class Batch:
                 raise invalid(
                     f"{key} changed or became known on {', '.join(missing)}, and the merged text does not say how",
                     "Put effective_from and earlier=[{until, then, when?, exceptions?, acceptance?, since?}] with these dates "
-                    "into content, newest first; an item says only what the rules known at that time said. "
+                    "into content, newest first, or earlier=[] when nothing is known from before; an item says only what the rules known at that time said. "
                     "effective_from='' drops all dates.",
                 )
         first = min(firsts)  # '' when one of the rules has no first day, so that all times are known

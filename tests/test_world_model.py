@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from world_helpers import NODE, RULE, World, world_fixture  # noqa: F401
+from world_helpers import NODE, RULE, WordEmbedder, World, world_fixture  # noqa: F401
 
+from turbo_memory_mcp import retrieval_index
 from turbo_memory_mcp.world import schema
 from turbo_memory_mcp.world.ops import Batch
 from turbo_memory_mcp.world.store import WorldStore
@@ -300,6 +301,7 @@ def test_revise_needs_the_expected_version(world: World) -> None:
 
 
 def _revise_in_process(home: str, start: Any, value: str, results: Any) -> None:
+    retrieval_index.build_default_embedder = WordEmbedder  # a new process has no fixtures
     world = World(Path(home), session=value)
     episode = world.reviewed(f"make it {value}", source="human")
     start.wait(30)
@@ -431,6 +433,7 @@ def test_a_failure_before_the_commit_point_leaves_the_previous_version(
 
 
 def _create_many(home: str, start: Any, prefix: str) -> None:
+    retrieval_index.build_default_embedder = WordEmbedder  # a new process has no fixtures
     world = World(Path(home), session=prefix)
     episode = world.reviewed("many")
     start.wait(30)
@@ -620,6 +623,7 @@ def test_versions_a_crash_left_behind_are_not_part_of_the_model(world: World) ->
 
 
 def _write_forever(home: str, ready: Any) -> None:
+    retrieval_index.build_default_embedder = WordEmbedder  # a new process has no fixtures
     world = World(Path(home), session="writer")
     store = world.store
     ready.set()
