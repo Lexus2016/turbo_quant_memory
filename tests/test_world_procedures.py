@@ -1701,10 +1701,17 @@ PEM = f"-----BEGIN MADE UP-----\nMII{PART}\n-----END MADE UP-----"
     ("key: |\n  " + PEM.replace("\n", "\n  ") + "\nnext: 1\n", PEM),
     (f"postgresql://svc:{PART}#Lq81@db.example.com/x", f"{PART}#Lq81"),
     (f"postgresql://svc:a/b?{PART}@db.example.com/x", f"a/b?{PART}"),
+    (f"postgresql://svc:a/{PART}@db.example.com/x?mail=b@c.example", f"a/{PART}"),
 ])
 def test_no_piece_of_a_password_stays_open(value: str, password: str) -> None:
     text = f"[{password}] db.example.com"
     assert runner.mask(text, [value, *secret_parts(value, declared=True)]) == "[***] db.example.com"
+
+
+def test_the_first_word_of_a_passphrase_stays_a_word() -> None:
+    for value in ("Password=correct horse battery", "client_secret: correct horse battery", "Server=a;Password=correct horse battery;X=1"):
+        found = secret_parts(value, declared=True)
+        assert "correct horse battery" in found and "correct" not in found
 
 
 def test_random_passwords_are_found_in_every_kind_of_configuration() -> None:
@@ -1842,6 +1849,8 @@ ONE, TWO = "robot@studio-77.example", "gx7-made-up-Kq20vLm93Zt"
     (f"from {ONE}", "from ", False),  # only the beginning
     (f"from X{ONE} to", "from *** to", False),  # more than a secret under the mask
     (f"{TWO}-{ONE}-x", "***-***-x", True),  # the text between the masks occurs in the first secret too
+    (f"{TWO}-{ONE}-{TWO}", f"***-***-{TWO}", True),
+    ("q-" * 51 + ONE, "***-***", False),
     ({ONE: 1, "b": TWO}, {"***": 1, "b": TWO}, True),
     ({f"{ONE}/{TWO}": 1}, {f"***/{TWO}": 1}, True),
     ({ONE: 1, "b": TWO}, {ONE: 1, "b": "***"}, True),
