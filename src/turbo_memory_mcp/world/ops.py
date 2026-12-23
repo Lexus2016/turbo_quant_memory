@@ -298,7 +298,7 @@ class Batch:
             self._check_version(op, target_id, target, "merge")
         content = validate_content(kind, op.get("content"))
         active = target is not None and target["status"] != RETIRED
-        self._keep_dates(op["content"], [*sources, *([target_id] if active else [])])
+        self._keep_dates(op["content"], content, [*sources, *([target_id] if active else [])])
         inherited = [ref for source_id in sources for ref in self.elements[source_id]["evidence"]]
         # The merged text is new, so only this operation's own evidence can confirm it.
         entry = self.put_version(
@@ -317,17 +317,28 @@ class Batch:
             self.draft_dependents(key)
         return target_id
 
-    def _keep_dates(self, given: Mapping[str, Any], element_ids: Sequence[str]) -> None:
-        """A merge writes new text, so dates of the merged rules must be carried over or dropped on purpose."""
+    def _keep_dates(self, given: Mapping[str, Any], merged: Mapping[str, Any], element_ids: Sequence[str]) -> None:
+        """A merge writes new text, so dates of the merged rules must be carried over or dropped on purpose.
+
+        ``given`` is what the caller sent, ``merged`` the same content validated.
+        """
 
         start, earlier = given.get("effective_from"), given.get("earlier")
         if start == "":
             return
-        named = {start, *(str(item.get("until")) for item in earlier or [] if isinstance(item, Mapping))}
+        periods = merged.get("earlier", [])
+        named = {merged.get("effective_from"), *(item["until"] for item in periods)}
+        since = periods[-1].get("since", "") if periods else ""
         for element_id in element_ids:
             content = self.content_of(element_id)
-            dates = [content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))]
+            dates = {content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))}
             missing = sorted(day for day in dates if day and (start is None or earlier is None or day not in named))
+            unknown = content["earlier"][-1].get("since") if content.get("earlier") else None
+            if not missing and unknown and since < unknown:
+                raise invalid(
+                    f"what {self.elements[element_id]['key']} said before {unknown} is not known, and the merged text claims to know",
+                    f"Put since='{unknown}' into the last item of content.earlier, or effective_from='' to drop all dates.",
+                )
             if missing:
                 raise invalid(
                     f"{self.elements[element_id]['key']} changed on {', '.join(missing)}, and the merged text does not say how",

@@ -18,11 +18,21 @@ if TYPE_CHECKING:
 MASK = "***"
 _MIN_FORM_CHARS = 4
 _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
+# \\uXXXX (a pair for a character beyond the basic plane), \\xXX, an HTML reference, an ASCII percent code,
+# and any other run of backslashes.
+_ESCAPE_LAYERS = 4
+_LINE_CHARS = str.maketrans("\a\b\f\n\r\t\v", "abfnrtv")
+_ANY_ESCAPE_RE = re.compile(
+    r"\\+u([dD][89abAB][0-9a-fA-F]{2})\\+u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|\\+u([0-9a-fA-F]{4})|\\+x([0-9a-fA-F]{2})|&#[xX]0*([0-9a-fA-F]{1,5});|%([0-7][0-9a-fA-F])"
+    r"|&#0*([0-9]{1,6});|\\+"
+)
 # A stored value such as "postgres" or "admin" is also an ordinary word. Refusing every text that
 # holds it would stop learning, so only values that cannot be a word are looked for.
 _MIN_VAULT_CHARS = 6
 _WORD_CHARS = 16
-_MIN_DIGITS = 8  # a shorter number, such as 100000, turns up in ordinary data
+_MIN_DIGITS = 8  # a shorter number, such as 100000 or 1,500.75, turns up in ordinary data
+_NUMBER_RE = re.compile(r"[-+]?[\d.,_ ]+")
 _WORDS_RE = re.compile(r"[^\W\d_]+(?:[-_. ][^\W\d_]+)*(?:[-_.]\d{1,2})?")  # postgres, us-east-1
 _CREDENTIAL_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -72,50 +82,116 @@ def secret_forms(value: str) -> set[str]:
     return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
 
 
+def plain_view(text: str) -> tuple[str, list[int]]:
+    """``text`` with its escapes undone, and where in ``text`` each character of the result begins.
+
+    A program may escape any character it likes, so the variants of a secret
+    cannot all be listed; undoing the escapes leaves one. Backslashes are left
+    out: before an escape, one that belongs to the secret looks like one more
+    level of nesting. For the same reason a line break becomes the letter that
+    escapes write it with. The last position is the end of the text.
+    """
+
+    view, starts = _undone_once(text)
+    for _ in range(_ESCAPE_LAYERS - 1):  # %5C%75 and the like: undoing one escape can complete another
+        if _ANY_ESCAPE_RE.search(view) is None:
+            break
+        view, inner = _undone_once(view)
+        starts = [starts[position] for position in inner]
+    return view.translate(_LINE_CHARS), starts
+
+
+def _undone_once(text: str) -> tuple[str, list[int]]:
+    view: list[str] = []
+    starts: list[int] = []
+    cursor = 0
+    for match in _ANY_ESCAPE_RE.finditer(text):
+        view.append(text[cursor:match.start()])
+        starts.extend(range(cursor, match.start()))
+        shown = _undone(match).replace("\\", "")
+        view.append(shown)
+        starts.extend([match.start()] * len(shown))
+        cursor = match.end()
+    view.append(text[cursor:])
+    starts.extend(range(cursor, len(text) + 1))
+    return "".join(view), starts
+
+
+def _undone(match: re.Match[str]) -> str:
+    high, low, *codes, decimal = match.groups()
+    if high:
+        return chr(0x10000 + ((int(high, 16) - 0xD800) << 10) + int(low, 16) - 0xDC00)
+    code = next((item for item in codes if item), None)
+    if code is not None:
+        return chr(int(code, 16))
+    return chr(int(decimal)) if decimal else ""
+
+
+def plain_secrets(secrets: Iterable[str]) -> list[str]:
+    """What to look for in a ``plain_view``, longest first."""
+
+    views = {plain_view(value.strip())[0] for value in secrets}
+    return sorted((view for view in views if len(view) >= _MIN_FORM_CHARS), key=len, reverse=True)
+
+
 def mask(text: str, secrets: Iterable[str]) -> str:
     """Replace every form of every secret, longest first so that no part of one is left behind."""
 
-    return _replace(text, _longest_first(secrets))
+    return _replace(text, *_wanted(secrets))
 
 
 def mask_json(value: Any, secrets: Iterable[str]) -> Any:
-    """Mask decoded JSON too: any character may be written as ``\\uXXXX``, which hides a secret from ``mask``."""
+    """Mask the names and texts of decoded JSON."""
 
-    return _mask_node(value, _longest_first(secrets))
-
-
-def _longest_first(secrets: Iterable[str]) -> list[str]:
-    return sorted({form for value in secrets for form in secret_forms(value)}, key=len, reverse=True)
+    return _mask_node(value, *_wanted(secrets))
 
 
-def _replace(text: str, forms: Sequence[str]) -> str:
+def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
+    values = list(secrets)
+    return sorted({form for value in values for form in secret_forms(value)}, key=len, reverse=True), plain_secrets(values)
+
+
+def _replace(text: str, forms: Sequence[str], plain: Sequence[str]) -> str:
     for form in forms:
         text = text.replace(form, MASK)
+    if _ANY_ESCAPE_RE.search(text) is None:
+        return text
+    for secret in plain:
+        view, starts = plain_view(text)
+        parts, cursor, found = [], 0, view.find(secret)
+        while found >= 0:
+            end = found + len(secret)
+            parts += [text[cursor:starts[found]], MASK]
+            cursor, found = starts[end], view.find(secret, end)
+        text = "".join([*parts, text[cursor:]])
     return text
 
 
-def _mask_node(node: Any, forms: Sequence[str]) -> Any:
+def _mask_node(node: Any, forms: Sequence[str], plain: Sequence[str]) -> Any:
     if isinstance(node, str):
-        return _replace(node, forms)
+        return _replace(node, forms, plain)
     if isinstance(node, Mapping):
-        return {_replace(str(name), forms): _mask_node(item, forms) for name, item in node.items()}
+        return {_replace(str(name), forms, plain): _mask_node(item, forms, plain) for name, item in node.items()}
     if isinstance(node, list):
-        return [_mask_node(item, forms) for item in node]
+        return [_mask_node(item, forms, plain) for item in node]
     return node
 
 
 def _strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, Mapping):
-        for name, item in value.items():
-            yield str(name)
-            yield from _strings(item)
-    elif isinstance(value, Sequence) and not isinstance(value, bytes):
-        for item in value:
-            yield from _strings(item)
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        yield str(value)
+    """Every text and number in a payload, in no particular order. A loop, so that no nesting is too deep."""
+
+    waiting = [value]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, Mapping):
+            yield from map(str, item)
+            waiting.extend(item.values())
+        elif isinstance(item, Sequence) and not isinstance(item, bytes):
+            waiting.extend(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            yield str(item)
 
 
 def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
@@ -124,10 +200,11 @@ def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
     texts = list(_strings(payload))
     # Line breaks become spaces before a text is stored, which can put a broken secret together again.
     whole = "\0".join([*texts, *(one_line(text) for text in texts)])
-    if _CREDENTIAL_RE.search(whole):
+    view = plain_view(whole)[0]
+    if _CREDENTIAL_RE.search(whole) or _CREDENTIAL_RE.search(view):
         raise _refusal("a credential")
     for name, value in vault_values(world).items():
-        if any(form in whole for form in secret_forms(value)):
+        if any(form in whole for form in secret_forms(value)) or any(form in view for form in plain_secrets([value])):
             raise _refusal(f"the value of the secret {name!r}")
 
 
@@ -159,7 +236,9 @@ def vault_values(world: WorldStore) -> dict[str, str]:
 def _least_length(value: str) -> int:
     if _WORDS_RE.fullmatch(value):
         return _WORD_CHARS
-    return _MIN_DIGITS if value.isdigit() else _MIN_VAULT_CHARS
+    if _NUMBER_RE.fullmatch(value) and sum(char.isdigit() for char in value) < _MIN_DIGITS:
+        return len(value) + 1
+    return _MIN_VAULT_CHARS
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "secret_forms", "vault_values"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "plain_secrets", "plain_view", "secret_forms", "vault_values"]

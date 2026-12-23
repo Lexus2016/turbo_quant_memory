@@ -403,8 +403,13 @@ def _write_whole(path: Path, data: bytes) -> None:
         return
     if target.exists() and not os.access(target, os.W_OK):
         raise PermissionError(f"{path} is read-only")
+    if target.exists() and (target.stat().st_nlink > 1 or not os.access(target.parent, os.W_OK)):
+        target.write_bytes(data)  # replacing it would break its other names, or is not allowed in this folder
+        return
     part = target.with_name(f".{target.name}.{os.getpid()}.part")
     try:
+        if target.exists():
+            part.touch(mode=0o600)  # nobody may read a private result before its mode is copied
         part.write_bytes(data)
         if target.exists():
             shutil.copymode(target, part)

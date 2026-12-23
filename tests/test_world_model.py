@@ -263,7 +263,8 @@ def test_a_text_beyond_the_limit_leaves_its_days_empty() -> None:
     assert len(content["earlier"]) == schema.MAX_LIST_ITEMS and content["earlier"][-1]["since"] == "2004-01-01"
 
 
-@pytest.mark.parametrize("dates", [    {"earlier": [{"until": "2026-09-01", "then": "A"}]},
+@pytest.mark.parametrize("dates", [
+    {"earlier": [{"until": "2026-09-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-11-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-09-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "A"}, {"until": "2026-10-01", "then": "B"}]},
@@ -472,6 +473,34 @@ def test_an_incomplete_version_harms_nothing_else(world: World, damage: str) -> 
     assert world("get_world_element", id="other")["code"] == "model_damaged"
     assert "slot" in world.session("s2")("start_task", goal="publish")["brief"]
     assert world("semantic_search", query="publishing notes")["items"]
+
+
+def test_a_merge_keeps_since_and_accepts_any_way_to_write_a_date(world: World) -> None:
+    old = {"until": "2026-10-01", "since": "2020-01-01", "then": "A"}
+    for key in ("a", "b"):
+        episode = world.reviewed("x")
+        assert world("update_world_model", episode_ids=[episode], ops=[_create(key, effective_from="2026-10-01", earlier=[old])])["status"] == "ok"
+
+    def merge(**period: Any) -> dict[str, Any]:
+        content = {**RULE, "effective_from": "20261001", "earlier": [{"until": " 2026-10-01 ", "then": "A", **period}]}
+        return world("update_world_model", episode_ids=[world.reviewed("one")],
+                     ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
+
+    refused = merge()
+    assert refused["code"] == "invalid_schema" and "2020-01-01" in refused["conflicts"][0]["hint"]
+    assert merge(since="2020-01-01")["status"] == "ok"
+
+
+def test_a_confirmation_of_an_unseen_text_does_not_count_as_seeing_it(world: World) -> None:
+    world.rule()
+    reader, other = world.session("reader"), world.session("other")
+    assert "18:00" in reader("start_task", goal="publish")["brief"]
+    verdict = reader("finish_task", outcome="success", outcome_source="human", feedback="fine")["episode_id"]
+    other("update_world_model", episode_ids=[other.reviewed("moved")],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "publish at 21:30"}}])
+    assert reader("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[verdict])["status"] == "ok"
+    assert "21:30" in reader("start_task", goal="publish again")["brief"]
+    assert "21:30" not in reader("start_task", goal="and again")["brief"]
 
 
 def test_half_of_a_character_pair_is_refused(world: World) -> None:

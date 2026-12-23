@@ -323,6 +323,7 @@ def update_world_model_impl(
             for episode_id in cited:
                 world.read_episode(episode_id)
             batch = Batch(world)
+            versions = {element_id: entry["version"] for element_id, entry in batch.elements.items()}
             problems = []
             for position, op in enumerate(ops):
                 try:
@@ -345,14 +346,18 @@ def update_world_model_impl(
             session = world.read_session(str(context["session"]))
             session["learned"] = int(session["learned"]) + learned
             # The author knows a text it wrote whole; the next brief need not repeat it. Who confirmed a
-            # rule or changed one field may know no more than its name: that adds nothing to what it has seen.
+            # rule or changed one field may know no more than its name, or only an older text that another
+            # session has replaced since: that adds nothing to what it has seen.
+            written = {item["id"] for item in batch.applied if item["op"] in {"create", "merge"}}
             for item in batch.applied:
                 mark = f"{item['version']}:{item['status']}"
-                seen = session["given"].get(item["id"])
-                if item["op"] in {"create", "merge"}:
+                seen = session["given"].get(item["id"], "")
+                named = NAMED_ONLY if seen.startswith(NAMED_ONLY) else ""
+                if item["id"] in written:
                     session["given"][item["id"]] = mark
-                elif seen is not None:
-                    session["given"][item["id"]] = (NAMED_ONLY if seen.startswith(NAMED_ONLY) else "") + mark
+                elif seen.removeprefix(named).startswith(f"{versions[item['id']]}:"):
+                    session["given"][item["id"]] = named + mark
+                    versions[item["id"]] = item["version"]
             world.write_session(session)
         changed = list(dict.fromkeys([*(item["id"] for item in batch.applied), *batch.drafted, *batch.retired()]))
         answer: dict[str, Any] = {

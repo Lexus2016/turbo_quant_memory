@@ -190,13 +190,15 @@ def _stage(
     world: WorldStore, batch: Batch, key: str, content: dict[str, Any], evidence: list[str],
     source: str, cases: list[dict[str, Any]], *, op: str, reason: str = "",
 ) -> None:
-    for rule_key in content["rule_keys"]:
-        rule = batch.elements.get(element_id_for(KIND_RULE, rule_key))
+    rules = {rule_key: batch.elements.get(followed_rule(batch.elements, rule_key)) for rule_key in content["rule_keys"]}
+    for rule_key, rule in rules.items():
         if rule is None or rule["status"] == RETIRED:
             raise WorldError(
                 ERR_NOT_FOUND, f"rule_keys names {rule_key!r}, which is not an active rule",
                 "List keys of existing rules, or create the rule first.",
             )
+    # A rule merged into another one is applied through that one from now on.
+    content = {**content, "rule_keys": list(dict.fromkeys(rule["key"] for rule in rules.values() if rule is not None))}
     entry = batch.put_version(KIND_PROCEDURE, key, content, evidence, op=op, status=DRAFT, reason=reason)
     element_id = element_id_for(KIND_PROCEDURE, key)
     world.write_procedure_files(element_id, int(entry["version"]), source, cases)

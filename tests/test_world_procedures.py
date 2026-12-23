@@ -16,7 +16,7 @@ from world_helpers import RULE, World, world_fixture  # noqa: F401
 
 from turbo_memory_mcp import mcp_world, procedure_cli
 from turbo_memory_mcp.cli import main
-from turbo_memory_mcp.world import runner
+from turbo_memory_mcp.world import procedures, runner
 from turbo_memory_mcp.world.schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES, estimate_tokens
 from turbo_memory_mcp.world.store import sha256_hex
 
@@ -1041,7 +1041,7 @@ def test_hostile_code_is_refused_politely(shell: Shell, code: str) -> None:
 
 def test_a_very_deep_schema_is_refused_politely(shell: Shell) -> None:
     schema: dict[str, Any] = {}
-    for _ in range(400):
+    for _ in range(3000):
         schema = {"properties": {"a": schema}}
     assert shell.save(input_schema=schema)["code"] == "invalid_schema"
 
@@ -1327,6 +1327,146 @@ def test_a_damaged_procedure_does_not_spoil_an_applied_batch(shell: Shell) -> No
     shell.world.store.version_path(saved["procedure_id"], 1).write_text("{}", encoding="utf-8")
     episode = shell.world.reviewed("ok", outcome="success")
     assert shell.world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[episode])["status"] == "ok"
+
+
+@pytest.mark.parametrize("damage", ["{}", "{"])
+def test_a_damaged_procedure_does_not_stop_learning(shell: Shell, damage: str) -> None:
+    world = shell.world
+    world.rule()
+    saved = shell.save(rule_keys=["slot"])
+    shell("test", "double")
+    path = world.store.version_path(saved["procedure_id"], 1)
+    whole = path.read_bytes()
+    path.write_text(damage, encoding="utf-8")
+    world("start_task", goal="publish")
+    world("record_observation", expected="18:00", actual="19:30", element_id="slot")
+    assert world("finish_task", outcome="failure", outcome_source="human", feedback="19:30")["status"] == "ok"
+    answer = world("update_world_model", episode_ids=[world.reviewed("moved")],
+                   ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
+    assert answer["status"] == "ok"
+    path.write_bytes(whole)  # restored from a backup: the rule has changed meanwhile
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 2
+
+    path.write_text(damage, encoding="utf-8")
+    world("update_world_model", ops=[{"op": "retire", "id": saved["procedure_id"]}], episode_ids=[world.reviewed("drop")])
+    assert shell.save()["status"] == "ok"
+
+
+def test_a_procedure_can_be_changed_after_its_rules_were_merged(shell: Shell) -> None:
+    world = shell.world
+    for key in ("a", "b"):
+        _learned(shell, key, "doubling")
+    evidence = [f"episode:{world.reviewed('ok', outcome='success', task_type='doubling')}"]
+    saved = shell.save(rule_keys=["a", "b"], evidence=evidence)
+    world("update_world_model", episode_ids=[world.reviewed("one", task_type="doubling")],
+          ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": RULE}])
+    elements = world.store.read_index()
+    content = world.store.current_content(elements, saved["procedure_id"])
+    assert procedures.rules_left_out(elements, saved["procedure_id"], content) == []
+    before = procedures.basis_of(elements, saved["procedure_id"], content)
+    merged = next(entry for entry in elements.values() if entry["key"] == "all")
+    merged["version"] += 1
+    assert procedures.basis_of(elements, saved["procedure_id"], content) != before
+
+    path = world.store.code_path(saved["procedure_id"], 1)
+    path.write_text(path.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    assert shell("test", "double")[0] == 0
+    assert world("get_world_element", id="double", full=True)["element"]["content"]["rule_keys"] == ["all"]
+
+
+# The value as a JSON library, a shell or a web page may write it: which characters are escaped is up to the program.
+ODD_SECRET = "Zq7'k+R=w9&Lm2/xP"
+ODD_FORMS = [
+    r"Zq7\u0027k\u002BR=w9\u0026Lm2/xP", r"Zq7\\u0027k\\u002bR\\u003dw9&Lm2\/xP", r"\u005aq7'k+R=w9&Lm2/xP",
+    r"Zq7\x27k\x2bR=w9&Lm2/xP", "Zq7&#39;k&#43;R&#x3d;w9&#38;Lm2/xP", "Zq7'k%2BR=w9%26Lm2/xP",
+]
+
+
+@pytest.mark.parametrize("form", ODD_FORMS)
+def test_a_secret_is_found_whatever_characters_are_escaped(form: str) -> None:
+    assert runner.mask(f'{{"token":"{form}"}} \\n end', [ODD_SECRET]) == f'{{"token":"{runner.MASK}"}} \\n end'
+    assert runner.mask(form + form, [ODD_SECRET]) == runner.MASK * 2
+    assert runner.mask(r"C:\new\u0041 100% {}", [ODD_SECRET]) == r"C:\new\u0041 100% {}"
+
+
+def test_random_escaping_never_hides_a_secret() -> None:
+    import random
+
+    dice = random.Random(7)
+    for _ in range(3000):
+        secret = "".join(dice.choice("abcXYZ019'\"\\/+=&<>%#; ключ🎬") for _ in range(dice.randint(8, 24))).strip()
+        if len(secret) < 8:
+            continue
+        text = "".join(
+            char if dice.random() < 0.5 and char not in "\\\"" else json.dumps(char)[1:-1] if ord(char) > 126 or char in "\\\""
+            else dice.choice([f"\\u{ord(char):04x}", f"\\\\u{ord(char):04X}"])
+            for char in secret
+        )
+        assert runner.MASK in runner.mask(f"<{text}>", [secret]), (secret, text)
+
+
+@pytest.mark.parametrize("kept", [4, 7, 8, 9, 12, 20])
+def test_a_cut_inside_an_escaped_secret_leaves_no_part_of_it(kept: int) -> None:
+    capture = type("Capture", (), {"truncated": True, "kept": ("x" * 50 + ODD_FORMS[0][:kept]).encode()})()
+    assert runner._stream_text(capture, [ODD_SECRET], killed=False) == "x" * 50
+
+
+@pytest.mark.parametrize("ending", ["raise RuntimeError(text)", "print(text, 'and more')", "print(text, file=sys.stderr); sys.exit(75)",
+                                    "print(text, file=sys.stderr); print('{\"result\": 4}')"])
+def test_an_escaped_secret_reaches_no_record(shell: Shell, capsys: pytest.CaptureFixture[str], ending: str) -> None:
+    shell.world("set_secret", name="API_KEY", value=ODD_SECRET)
+    shell.save(code=f"import json, sys\njson.load(sys.stdin)\ntext = open('answer.txt').read()\n{ending}\n")
+    Path("answer.txt").write_text(ODD_FORMS[0], encoding="utf-8")
+    shell.world("start_task", goal="double")
+    capsys.readouterr()
+    main(["procedure", "run", "double", "--input", '{"n": 2}'])
+    printed = capsys.readouterr()
+    refused = shell.world("finish_task", outcome="failure", outcome_source="human", feedback=f"it said {ODD_FORMS[0]}")
+    assert refused["code"] == "secret_in_payload"
+    shell.world("finish_task", outcome="failure", outcome_source="human", feedback="it failed")
+    brief = shell.world.session("s2")("start_task", goal="double")["brief"]
+    part = ODD_FORMS[0][:14]
+    assert part not in printed.out + printed.err + brief
+    for path in shell.world.store.root.rglob("*"):
+        if path.is_file():
+            stored = path.read_text(encoding="utf-8", errors="replace")
+            assert part not in stored and json.dumps(part)[1:-1] not in stored, path
+
+
+@pytest.mark.parametrize(("value", "searched"), [("1500.75", False), ("-100000", False), ("1,000,000", False), ("48213377", True)])
+def test_only_long_numbers_from_the_vault_are_looked_for(shell: Shell, value: str, searched: bool) -> None:
+    shell.world("set_secret", name="N", value=value)
+    answer = shell.world("start_task", goal=f"pay {value} today")
+    assert (answer.get("code") == "secret_in_payload") == searched
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and devices")
+def test_output_keeps_other_names_of_a_file_and_writes_through_a_device(shell: Shell) -> None:
+    import subprocess
+
+    shell.save()
+    first, second = Path("first.json"), Path("second.json")
+    first.write_text("before", encoding="utf-8")
+    os.link(first, second)
+    assert shell("run", "double", "--input", '{"n": 1}', "--output", "first.json")[0] == 0
+    assert json.loads(second.read_text(encoding="utf-8")) == {"result": 2}
+
+    folder = Path("fixed")
+    folder.mkdir()
+    (folder / "out.json").write_text("before", encoding="utf-8")
+    folder.chmod(0o555)
+    try:
+        assert shell("run", "double", "--input", '{"n": 1}', "--output", "fixed/out.json")[0] == 0
+    finally:
+        folder.chmod(0o755)
+    assert json.loads((folder / "out.json").read_text(encoding="utf-8")) == {"result": 2}
+
+    target = Path("redirected.json")
+    with target.open("wb") as stream:
+        inode = target.stat().st_ino
+        subprocess.run([sys.executable, "-m", "turbo_memory_mcp", "procedure", "run", "double", "--input", '{"n": 1}',
+                        "--output", "/dev/stdout"], stdout=stream, check=True, timeout=60)
+    assert target.stat().st_ino == inode
 
 
 def test_a_map_node_does_not_report_the_rule_of_the_same_name(shell: Shell) -> None:

@@ -315,7 +315,11 @@ def draft_dependents(
     for element_id, entry in elements.items():
         if entry["kind"] != KIND_PROCEDURE or entry["status"] == RETIRED or entry.get("outdated_by"):
             continue
-        keys = content_of(element_id)["rule_keys"]
+        try:
+            keys = content_of(element_id)["rule_keys"]
+        except WorldError:
+            # Damaged, so it cannot run now. Whoever restores the file must not find it still trusted.
+            keys = [rule_key]
         if rule_key in keys or changed in {followed_rule(elements, key) for key in keys}:
             set_status(entry, DRAFT, reason=f"rule {rule_key} changed")
             entry["outdated_by"] = rule_key

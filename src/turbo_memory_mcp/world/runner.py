@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -22,10 +23,11 @@ from pathlib import Path
 from typing import IO, Any
 
 from .schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES
-from .secret_guard import MASK, mask, secret_forms
+from .secret_guard import MASK, mask, plain_secrets, plain_view, secret_forms
 from .store import sha256_hex
 
 _CHUNK = 65_536
+_CUT_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]?)?$")
 _TREE_POLL_SECONDS = 0.2
 _KILL_GRACE_SECONDS = 1.0
 _KILL_ROUNDS = 20
@@ -91,8 +93,17 @@ def _stream_text(capture: _Capture, secrets: Sequence[str], *, killed: bool) -> 
 def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
     """Drop an ending that is the beginning of a secret: the capture stopped inside it, so mask() missed it."""
 
+    text = text[: len(text) - _begun(text, {form for value in secrets for form in secret_forms(value)})]
+    view, starts = plain_view(_CUT_ESCAPE_RE.sub("", text))
+    begun = _begun(view, plain_secrets(secrets))
+    return text[: starts[len(view) - begun]] if begun else text
+
+
+def _begun(text: str, forms: Iterable[str]) -> int:
+    """How many of the last characters of ``text`` begin one of the forms."""
+
     longest = 0
-    for form in {form for value in secrets for form in secret_forms(value)}:
+    for form in forms:
         # Only where the last character of the text occurs in the form can a beginning of it end the text.
         end = form.rfind(text[-1:], longest, min(len(form) - 1, len(text)))
         while end >= longest and text:
@@ -100,7 +111,7 @@ def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
                 longest = end + 1
                 break
             end = form.rfind(text[-1], longest, end)
-    return text[: len(text) - longest]
+    return longest
 
 
 def execute(

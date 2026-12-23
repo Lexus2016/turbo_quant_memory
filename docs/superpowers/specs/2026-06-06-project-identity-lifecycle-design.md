@@ -10,7 +10,7 @@
 `resolve_project_identity` (`identity.py:47`) is a **pure function of the current git/path state**: `project_id = sha256(identity_source)[:16]`, where `identity_source` is the normalized `git remote get-url origin` when a remote exists (`kind=git_remote`), else the absolute repo path (`kind=repo_path`). Two consequences:
 
 1. **Identity split.** Adding a git remote to a repo that already has notes flips the identity source (path → remote) → a brand-new bucket id → the existing notes become invisible to the now-active identity. This happened to "Тяни-Толкай" (37-note path bucket stranded behind a 7-note remote bucket) and was healed by hand.
-2. **No lifecycle.** The resolver only ever *creates* buckets (first use of a cwd); nothing ever reaps them. Buckets whose `project_root` no longer exists on disk (e.g. `1` at `/Users/admin/Downloads/1`, `cats-antidetect-llvmpipe-xvfb`) accumulate forever.
+2. **No lifecycle.** The resolver only ever *creates* buckets (first use of a cwd); nothing ever reaps them. Buckets whose `project_root` no longer exists on disk (e.g. a folder once opened in `~/Downloads`) accumulate forever.
 
 ## Goal
 

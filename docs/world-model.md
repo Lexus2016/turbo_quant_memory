@@ -108,6 +108,7 @@ Without hooks, a session in which the agent never calls tqmemory teaches nothing
 - One of the three runs saved 29.6%, the others 42% and 31%.
 - Two rules about which of several problems comes first stayed unlearned in some runs. Those tasks failed in every attempt.
 - We improved the brief and the answers after watching agents work on the same new tasks in earlier versions. The rules of the studio are not in the product, but the tasks were not unseen by its authors.
+- Those earlier versions are not in the table. Six full runs of them took 38,600–101,000 tokens per new task, five of the six more than notes only; in two of the six the agent's shell found an older installation, which made them invalid.
 - The runs used the build before the last review fixes. All 97 briefs and element answers that the agents asked for on the new tasks and in the exam were then replayed on the release and are identical; the learning phase was not repeated.
 - Tokens count every model call, with cached input at full weight. They are not a price.
 

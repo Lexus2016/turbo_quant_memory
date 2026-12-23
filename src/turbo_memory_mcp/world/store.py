@@ -206,7 +206,7 @@ class WorldStore:
         except ValueError as exc:
             raise WorldError(
                 ERR_MODEL_DAMAGED, f"version {version} of {element_id} cannot be read: {exc}",
-                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or create the element anew.",
+                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or retire the element and create it anew.",
             ) from None
         if record is None:
             raise WorldError(
@@ -219,7 +219,7 @@ class WorldStore:
         if not fields or record.get("version") != version or not content.keys() >= fields.keys():
             raise WorldError(
                 ERR_MODEL_DAMAGED, f"version {version} of {element_id} is incomplete",
-                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or create the element anew.",
+                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or retire the element and create it anew.",
             )
         return {**record, "content": content}
 
