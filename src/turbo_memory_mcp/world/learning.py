@@ -140,6 +140,7 @@ def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
 
     counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
     latest: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    sources: dict[tuple[str, tuple[str, ...]], set[str]] = {}
     for episode in world.list_episodes():
         if episode["outcome"] != OUTCOME_SUCCESS:
             if is_trusted(episode):
@@ -151,13 +152,15 @@ def repeated_work(world: WorldStore) -> list[dict[str, Any]]:
         signature = (episode["task_type"], _step_signature(episode["steps"]))
         counts[signature] += 1
         latest[signature] = episode
-    covered = {
-        task_type for entry in world.read_index().values()
-        if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED for task_type in entry["task_types"]
-    }
+        sources.setdefault(signature, set()).add(f"episode:{episode['id']}")
+    procedures = [
+        entry for entry in world.read_index().values() if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED
+    ]
+    covered = {task_type for entry in procedures for task_type in entry["task_types"]}
+    cited = {reference for entry in procedures for reference in entry["evidence"]}
     candidates = []
     for (task_type, sequence), times in counts.most_common():
-        if times < REPEATS_FOR_PROCEDURE or task_type in covered:
+        if times < REPEATS_FOR_PROCEDURE or task_type in covered or sources[(task_type, sequence)] & cited:
             continue
         candidate: dict[str, Any] = {"task_type": task_type, "times": times, "hint": _PROCEDURE_HINT}
         if sequence:
@@ -306,12 +309,11 @@ def _add_reminder(
 def _safe_goal(text: Any) -> str:
     """The goal of a task nobody named, from the call that opened it; empty if it holds a credential."""
 
-    goal = _clip(str(text), 600)
     try:
-        ensure_no_secrets(goal)
+        ensure_no_secrets(str(text))  # before the cut, which could leave most of a credential unrecognized
     except WorldError:
         return ""
-    return goal
+    return _clip(str(text), 600)
 
 
 def begin_call(world: WorldStore, context: Mapping[str, Any]) -> dict[str, Any]:

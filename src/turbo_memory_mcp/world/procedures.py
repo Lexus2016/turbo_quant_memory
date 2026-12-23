@@ -20,26 +20,27 @@ from .schema import (
     DRAFT,
     EFFECTS_EXTERNAL,
     ERR_NOT_FOUND,
+    ERR_VERSION_CONFLICT,
     FAILURES_TO_DEGRADE,
     KIND_PROCEDURE,
     KIND_RULE,
     MAX_CODE_BYTES,
     MAX_LIST_ITEMS,
     RETIRED,
+    RUN_FAILED,
+    RUN_OK,
+    RUN_RESULTS,
     VERIFIED,
     WorldError,
     element_id_for,
     invalid,
     normalize_key,
+    schema_error,
     text_field,
     validate_content,
 )
 from .store import WorldStore, canonical_json, enqueue, sha256_hex, stamp
 
-RUN_OK = "ok"
-RUN_FAILED = "failed"
-RUN_UNAVAILABLE = "unavailable"
-RUN_RESULTS = (RUN_OK, RUN_FAILED, RUN_UNAVAILABLE)
 _MANIFEST_EXTRAS = ("key", "evidence", "expected_version")
 _COMPUTED = ("code_sha256", "tests_sha256")
 
@@ -53,7 +54,7 @@ def check_code(code: Any) -> str:
         raise invalid(f"code is larger than {MAX_CODE_BYTES} bytes")
     try:
         tree = ast.parse(code)
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as exc:
         raise invalid(f"code is not valid Python: {exc}") from None
     imported: set[str] = set()
     for node in ast.walk(tree):
@@ -86,8 +87,8 @@ def check_tests(tests: Any) -> list[dict[str, Any]]:
         name = text_field(case.get("name"), f"tests[{position}].name", required=False) or f"test {position + 1}"
         cases.append({"name": name, "input": case["input"], "expected_output": case["expected_output"]})
     try:
-        json.dumps(cases)
-    except (TypeError, ValueError) as exc:
+        json.dumps(cases, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
         raise invalid(f"tests must be plain JSON values: {exc}") from None
     return cases
 
@@ -122,8 +123,19 @@ def save(world: WorldStore, manifest: Any, code: Any, tests: Any) -> tuple[Batch
         {**given, "code_sha256": sha256_hex(source.encode("utf-8")),
          "tests_sha256": sha256_hex(canonical_json(cases).encode("utf-8"))},
     )
+    _check_cases_fit(content, cases)
     _stage(world, batch, key, content, evidence, source, cases, op="create" if expected is None else "revise")
     return batch, element_id
+
+
+def _check_cases_fit(content: Mapping[str, Any], cases: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse a procedure whose own tests contradict its schemas; it could never pass."""
+
+    for case in cases:
+        for part, schema in (("input", "input_schema"), ("expected_output", "output_schema")):
+            problem = schema_error(content[schema], case[part])
+            if problem is not None:
+                raise invalid(f"{case['name']}: {part} does not fit {schema}: {problem}")
 
 
 def _stage(
@@ -157,7 +169,7 @@ def adopt_edited_code(world: WorldStore, element_id: str) -> Batch | None:
     content = batch.content_of(element_id)
     version = int(entry["version"])
     code, tests = world.read_code(element_id, version), world.read_tests(element_id, version)
-    if sha256_hex(code) == content["code_sha256"] and sha256_hex(tests) == content["tests_sha256"]:
+    if is_intact(content, code, tests):
         return None
     try:
         source, raw_cases = code.decode("utf-8"), json.loads(tests)
@@ -197,6 +209,12 @@ def approval_hash(element_id: str, version: int, content: Mapping[str, Any]) -> 
     return sha256_hex(canonical_json([element_id, version, dict(content)]).encode("utf-8"))
 
 
+def is_intact(content: Mapping[str, Any], code: bytes, tests: bytes) -> bool:
+    """Whether the files on disk are the ones this version was saved with."""
+
+    return sha256_hex(code) == content["code_sha256"] and sha256_hex(tests) == content["tests_sha256"]
+
+
 def is_approved(element_id: str, entry: Mapping[str, Any], content: Mapping[str, Any]) -> bool:
     if content["effects"] != EFFECTS_EXTERNAL:
         return True
@@ -208,10 +226,10 @@ def load(world: WorldStore, ref: str) -> dict[str, Any]:
     """Everything the runner needs to check and execute one procedure."""
 
     elements = world.read_index()
-    element_id = world.resolve(elements, ref)
+    element_id = world.resolve(elements, ref, prefer=KIND_PROCEDURE)
     entry = _procedure_entry(elements, element_id)
     version = int(entry["version"])
-    content = world.read_version(element_id, version)["content"]
+    content = world.current_content(elements, element_id)
     return {
         "id": element_id, "key": entry["key"], "version": version, "status": entry["status"], "content": content,
         "approved": is_approved(element_id, entry, content), "basis": basis_of(elements, element_id, content),
@@ -225,8 +243,10 @@ def approve(world: WorldStore, element_id: str, version: int) -> dict[str, Any]:
     elements = world.read_index()
     entry = _procedure_entry(elements, element_id)
     if int(entry["version"]) != version:
-        raise WorldError("version_conflict", f"{entry['key']} changed while you were reading it", "Review it again.")
-    content = world.read_version(element_id, version)["content"]
+        raise WorldError(ERR_VERSION_CONFLICT, f"{entry['key']} changed while you were reading it", "Review it again.")
+    content = world.current_content(elements, element_id)
+    if not is_intact(content, world.read_code(element_id, version), world.read_tests(element_id, version)):
+        raise WorldError(ERR_VERSION_CONFLICT, f"the files of {entry['key']} were edited", "Test it, then review it again.")
     entry["approval"] = {"hash": approval_hash(element_id, version, content), "at": stamp()}
     entry["updated_at"] = stamp()
     world.commit_index(elements)
@@ -242,9 +262,9 @@ def record(
     if result not in RUN_RESULTS:
         raise invalid(f"result must be one of: {', '.join(RUN_RESULTS)}")
     elements = world.read_index()
-    entry = _procedure_entry(elements, element_id)
-    content = world.read_version(element_id, int(entry["version"]))["content"]
-    if basis_of(elements, element_id, content) != basis:
+    entry = elements[element_id]
+    content = world.current_content(elements, element_id)
+    if entry["status"] == RETIRED or basis_of(elements, element_id, content) != basis:
         # The procedure or one of its rules changed meanwhile: the result is about something else.
         return {"recorded": False, "status": entry["status"], "reason": "the procedure or its rules changed during the run"}
     entry["runs"][result] = int(entry["runs"][result]) + 1
@@ -265,12 +285,13 @@ def record(
             set_status(entry, DEGRADED, reason=f"{FAILURES_TO_DEGRADE} {name}s failed in a row")
     world.commit_index(elements)
     if not is_test:
-        _note_in_episode(world, queue, element_id, entry["key"], result, detail)
+        _note_in_episode(world, queue, element_id, entry, result, detail)
     return {"recorded": True, "status": entry["status"], "consecutive_failures": entry["consecutive_failures"]}
 
 
 def _note_in_episode(
-    world: WorldStore, queue: dict[str, dict[str, Any]], element_id: str, key: str, result: str, detail: str
+    world: WorldStore, queue: dict[str, dict[str, Any]], element_id: str, entry: Mapping[str, Any],
+    result: str, detail: str,
 ) -> None:
     """Credit a run to the task in progress, when it is clear which one that is."""
 
@@ -280,7 +301,7 @@ def _note_in_episode(
     mark_used(episode, element_id)
     if result == RUN_FAILED:
         episode["observations"].append(
-            {"element_id": element_id, "expected": f"{key} succeeds", "actual": detail[:500] or "failed",
+            {"element_id": element_id, "version": entry["version"], "expected": f"{entry['key']} succeeds", "actual": detail[:500] or "failed",
              "match": False, "at": stamp()}
         )
     episode["last_activity_at"] = stamp()
@@ -289,9 +310,6 @@ def _note_in_episode(
 
 
 __all__ = [
-    "RUN_FAILED",
-    "RUN_OK",
-    "RUN_UNAVAILABLE",
     "adopt_edited_code",
     "approve",
     "load",

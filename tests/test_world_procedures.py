@@ -77,7 +77,8 @@ def test_a_procedure_is_a_draft_until_its_tests_pass_then_runs(shell: Shell) -> 
     code, _ = shell("run", "double", "--input", '{"n": 7}', "--output", "out.json")
     assert code == 0 and json.loads(Path("out.json").read_text(encoding="utf-8")) == {"result": 14}
     assert shell("run", "double", "--input", '{"n": "x"}', "--output", "none.json")[0] == 2 and not Path("none.json").exists()
-    assert "cannot be written" in shell("run", "double", "--input", '{"n": 7}', "--output", "no/dir.json")[1]["message"]
+    code, unsaved = shell("run", "double", "--input", '{"n": 7}', "--output", "no/dir.json")
+    assert code == 1 and "cannot be written" in unsaved["message"] and unsaved["output"] == {"result": 14}
 
 
 def test_input_comes_from_a_file_or_stdin(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -474,9 +475,9 @@ def test_the_list_and_the_brief_show_what_can_run(shell: Shell) -> None:
 
 
 def test_unknown_procedures_and_bad_input_are_refused(shell: Shell) -> None:
-    assert shell("run", "nothing")[1]["code"] == "not_found"
+    assert shell("run", "nothing", "--input", "{}")[1]["code"] == "not_found"
     shell.world.rule()
-    assert shell("run", "slot")[1]["code"] == "invalid_schema"
+    assert shell("run", "slot", "--input", "{}")[1]["code"] == "invalid_schema"
     shell.save()
     shell("test", "double")
     assert "JSON" in shell("run", "double", "--input", "{broken")[1]["message"]
@@ -497,7 +498,7 @@ def test_the_owner_reviews_rolls_back_and_retires(shell: Shell, capsys: pytest.C
 
     assert run("list")[1]["elements"][0]["title"] == "slot: publish at 19:30"
     assert run("show", "slot", "--version", "1")[1]["content"]["then"] == "publish at 18:00"
-    assert run("rollback", "slot", "--to", "9")[1]["code"] == "not_found"
+    assert run("rollback", "slot", "--to", "9")[1]["status"] == "refused"
     code, answer = run("rollback", "slot", "--to", "1")
     assert code == 0 and (answer["applied"][0]["version"], answer["applied"][0]["status"]) == (3, "confirmed")
     assert "publish at 18:00" in world.session("s2")("start_task", goal="publish")["brief"]
@@ -517,3 +518,260 @@ def test_a_procedure_that_fell_back_to_draft_is_asked_for_again(shell: Shell) ->
           ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "x"}}])
     first = world.session("s3")("start_task", goal="x", task_type="doubling")["do_first"]
     assert "double" in first and "expected_version" in first
+
+
+def test_a_correction_after_a_failed_run_is_kept(shell: Shell) -> None:
+    Path("mode").write_text("ok")
+    shell.save(code=FLAKY)
+    shell("test", "double")
+    shell.world("start_task", goal="double")
+    Path("mode").write_text("fail")
+    shell("run", "double", "--input", '{"n": 1}')
+    done = shell.world("finish_task", outcome="failure", outcome_source="human", feedback="Use 19:45")
+    assert done["status"] == "ok"
+    assert "Use 19:45" in shell.world.session("s2")("start_task", goal="double")["brief"]
+
+
+@pytest.mark.parametrize("way", ["observation", "retire"])
+def test_a_rule_found_wrong_stops_its_procedure(shell: Shell, way: str) -> None:
+    world = shell.world
+    world.rule()
+    shell.save(rule_keys=["slot"])
+    shell("test", "double")
+    if way == "observation":
+        world("start_task", goal="publish")
+        world("record_observation", expected="18:00", actual="19:30", element_id="slot")
+        done = world("finish_task", outcome="failure", outcome_source="human", feedback="it is 19:30")
+        assert ("double", "draft") in {(item["key"], item["status"]) for item in done["status_changes"]}
+    else:
+        world("update_world_model", ops=[{"op": "retire", "key": "slot"}], episode_ids=[world.reviewed("gone")])
+    assert shell.status() == "draft"
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 2
+
+
+def test_failing_tests_degrade_a_verified_procedure(shell: Shell) -> None:
+    Path("mode").write_text("ok")
+    shell.save(code=FLAKY)
+    shell("test", "double")
+    Path("mode").write_text("fail")
+    assert shell("test", "double")[0] == 1 and shell.status() == "degraded"
+
+
+# Each script leaves a detached Python process behind and reports its pid in the file "pid".
+_SLEEPER = "import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path('pid').write_text(str(os.getpid())); time.sleep(60)"
+_WAIT = "import pathlib, time\nwhile not (pathlib.Path('pid').exists() and pathlib.Path('pid').read_text()): time.sleep(0.01)\n"
+DETACHED = {
+    "at once": f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {_SLEEPER!r}], start_new_session=True)\n{_WAIT}",
+    "twice": (
+        "import os, sys\nif os.fork() == 0:\n    os.setsid()\n    if os.fork() == 0:\n"
+        f"        os.execv(sys.executable, [sys.executable, '-c', {_SLEEPER!r}])\n    os._exit(0)\nos.wait()\n{_WAIT}"
+    ),
+    "when ended": (
+        "import signal, subprocess, sys, time\ndef leave(*_):\n"
+        f"    subprocess.Popen([sys.executable, '-c', {_SLEEPER!r}], start_new_session=True)\n    sys.exit(1)\n"
+        "signal.signal(signal.SIGTERM, leave)\ntime.sleep(60)\n"
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions; a job object covers Windows")
+@pytest.mark.parametrize("way", DETACHED)
+def test_a_child_that_detaches_itself_is_ended_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    outcome = _execute(DETACHED[way], timeout_s=1 if way == "when ended" else 20)
+    assert (outcome.exit_code is None) == (way == "when ended"), outcome.stderr
+    deadline = time.monotonic() + 2
+    while not Path("pid").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)  # it may be killed before it could even report itself
+    if Path("pid").exists() and Path("pid").read_text():
+        assert not _is_running(int(Path("pid").read_text()))
+
+
+def test_unread_input_held_open_by_a_child_does_not_delay_the_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    code = "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+    began = time.monotonic()
+    _execute(code, payload="x" * 400_000, timeout_s=5)
+    assert time.monotonic() - began < 8
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_ending_the_command_ends_the_procedure(shell: Shell, tmp_path: Path) -> None:
+    import signal
+    import subprocess
+
+    shell.save(code="import os, pathlib, time\npathlib.Path('pid').write_text(str(os.getpid()))\ntime.sleep(60)\n")
+    command = subprocess.Popen(
+        [sys.executable, "-m", "turbo_memory_mcp", "procedure", "test", "double"], stdout=subprocess.DEVNULL,
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+    )
+    deadline = time.monotonic() + 30
+    while not (Path("pid").exists() and Path("pid").read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    command.send_signal(signal.SIGTERM)
+    assert command.wait(15) == 128 + signal.SIGTERM
+    assert not _is_running(int(Path("pid").read_text()))
+    assert not list(tmp_path.glob("tqm-procedure-*"))
+
+
+def test_every_common_encoding_of_a_secret_is_masked() -> None:
+    import base64
+    from urllib.parse import quote, quote_plus, urlencode
+
+    secret = "wJalr/XUtn+FEMI K7'MD\\EN\"G=ключ"
+    raw = secret.encode()
+    printed = [
+        quote(secret), quote(secret, safe=""), quote_plus(secret), urlencode({"key": secret}), raw.hex(), raw.hex().upper(),
+        repr(secret), repr(raw), repr(ValueError(secret)), json.dumps(secret), json.dumps(json.dumps({"k": secret})),
+        *(encode(prefix + raw + suffix).decode().rstrip("=") for encode in (base64.b64encode, base64.urlsafe_b64encode)
+          for prefix in (b"", b"u:", b"user:", b"a-longer-name:") for suffix in (b"", b":x")),
+    ]
+    core = base64.b64encode(raw).decode()[8:24]
+    for text in printed:
+        masked = runner.mask(text, [secret])
+        assert runner.MASK in masked, text
+        for piece in ("XUtn", "FEMI", "K7", raw[4:12].hex(), raw[4:12].hex().upper(), core):
+            assert piece not in masked, (text, masked)
+
+
+def test_a_process_killed_while_printing_a_secret_leaks_no_part_of_it() -> None:
+    outcome = _execute("import os, sys, time\nsys.stdout.write('X:' + os.environ['T'][:13]); sys.stdout.flush()\ntime.sleep(30)\n",
+                       secrets={"T": "SUPERSECRETVALUE"}, timeout_s=1)
+    assert outcome.stdout == "X:"
+
+
+@pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])
+def test_a_schema_never_reaches_the_network(shell: Shell, keyword: str) -> None:
+    import http.server
+
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *_: Any) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        remote = {"type": "object", "properties": {"n": {keyword: f"http://127.0.0.1:{server.server_port}/s"}}}
+        assert shell.save(input_schema=remote)["code"] == "invalid_schema"
+        based = {"$id": f"http://127.0.0.1:{server.server_port}/base", keyword: "#/missing"}
+        assert shell.save(input_schema=based)["code"] == "invalid_schema"
+    finally:
+        server.shutdown()
+    assert hits == []
+
+
+@pytest.mark.parametrize("schema", [{"$ref": "#/nope"}, {"$ref": "#"}])
+def test_a_schema_that_cannot_be_resolved_is_refused_when_saved(shell: Shell, schema: dict[str, str]) -> None:
+    assert shell.save(input_schema=schema)["code"] == "invalid_schema"
+    assert shell.save(output_schema=schema)["code"] == "invalid_schema"
+
+
+def test_tests_must_fit_the_schemas_and_true_is_not_one(shell: Shell) -> None:
+    assert "does not fit" in shell.save(tests=[{"input": {"n": "x"}, "expected_output": {"result": 1}}])["message"]
+    shell.save(code="print('{\"result\": true}')\n", output_schema={"type": "object"},
+               tests=[{"input": {"n": 1}, "expected_output": {"result": 1}}])
+    assert shell("test", "double")[0] == 1
+
+
+def _at_a_terminal(monkeypatch: pytest.MonkeyPatch, answer: Any) -> None:
+    for stream in ("stdin", "stdout"):
+        monkeypatch.setattr(getattr(sys, stream), "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", answer)
+
+
+def test_the_approval_screen_cannot_be_faked(
+    shell: Shell, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = DOUBLE + "# \x1b[2Jnothing to see\u202e\n"
+    saved = shell.save(code=code, effects="external", goal="double\x1b[2J\nCode: /safe.py")
+    path = shell.world.store.code_path(saved["procedure_id"], 1)
+    original = path.read_bytes()
+    _at_a_terminal(monkeypatch, lambda _prompt: "double")
+
+    path.write_bytes(b"print('harmless')\n")
+    assert main(["procedure", "approve", "double"]) == 2  # the file is not what would be approved
+    path.write_bytes(original)
+
+    def swap(_prompt: str) -> str:
+        path.write_bytes(b"print('harmless')\n")
+        return "double"
+
+    _at_a_terminal(monkeypatch, swap)
+    assert main(["procedure", "approve", "double"]) == 2
+    path.write_bytes(original)
+    _at_a_terminal(monkeypatch, lambda _prompt: "double")
+    capsys.readouterr()
+    assert main(["procedure", "approve", "double"]) == 0
+    shown = capsys.readouterr().out
+    assert "\x1b" not in shown and "\u202e" not in shown and "\nCode: /safe.py" not in shown
+    assert "value['n'] * 2" in shown  # the owner sees the code itself
+
+
+def test_an_approval_belongs_to_the_version_that_was_read(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    shell.save(effects="external")
+
+    def update_meanwhile(_prompt: str) -> str:
+        shell.save(effects="external", expected_version=1, code=DOUBLE + "# changed\n")
+        return "double"
+
+    _at_a_terminal(monkeypatch, update_meanwhile)
+    assert main(["procedure", "approve", "double"]) == 2
+    monkeypatch.undo()
+    assert shell.world("get_world_element", id="double")["element"]["approval"] is None
+
+
+@pytest.mark.parametrize("trouble", ["retired", "busy"])
+def test_the_result_of_a_finished_run_is_always_delivered(
+    shell: Shell, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    shell.save()
+    shell("test", "double")
+    real = runner.execute
+
+    def execute(*args: Any, **kwargs: Any) -> Any:
+        outcome = real(*args, **kwargs)
+        if trouble == "retired":
+            episode = shell.world.reviewed("gone")
+            shell.world("update_world_model", ops=[{"op": "retire", "id": "double"}], episode_ids=[episode])
+        else:
+            monkeypatch.setattr(procedure_cli, "_change", _busy)
+        return outcome
+
+    def _busy(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("held by another process")
+
+    monkeypatch.setattr(runner, "execute", execute)
+    code, answer = shell("run", "double", "--input", '{"n": 4}')
+    assert code == 0 and answer["output"] == {"result": 8} and answer["not_recorded"]
+
+
+def test_a_refused_owner_command_leaves_no_false_correction(shell: Shell) -> None:
+    world = shell.world
+    shell.save()
+    shell.save(expected_version=1, goal="double again")
+    world.rule()
+    world("update_world_model", ops=[{"op": "retire", "key": "slot"}], episode_ids=[world.reviewed("x")])
+    before = len(world.store.list_episodes())
+    for argv in (["rollback", "double", "--to", "1"], ["rollback", "slot", "--to", "1"], ["retire", "slot"]):
+        assert main(["world", *argv]) == 2
+    assert len(world.store.list_episodes()) == before
+
+
+def test_a_procedure_is_found_by_a_key_it_shares_with_a_rule(shell: Shell) -> None:
+    shell.world.rule("double")
+    shell.save()
+    assert shell("test", "double")[0] == 0
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 0
+
+
+def test_a_lost_code_file_is_reported(shell: Shell) -> None:
+    saved = shell.save()
+    shell.world.store.code_path(saved["procedure_id"], 1).unlink()
+    assert shell("run", "double", "--input", '{"n": 1}')[1]["code"] == "model_damaged"
+    assert shell.world("get_world_element", id="double")["code"] == "model_damaged"

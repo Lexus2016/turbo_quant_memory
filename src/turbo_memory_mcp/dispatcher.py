@@ -207,6 +207,22 @@ def _lock_project_identity(
         return None, False
 
 
+def _without_world_relations(value: Any) -> Any:
+    """Hide links to world elements from a client without the world model: it has no tool to follow them."""
+
+    if isinstance(value, list):
+        return [_without_world_relations(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    cleaned = {name: _without_world_relations(item) for name, item in value.items()}
+    if isinstance(cleaned.get("relations"), list):
+        cleaned["relations"] = [
+            item for item in cleaned["relations"]
+            if not (isinstance(item, dict) and any(str(end).startswith("world://") for end in item.values()))
+        ]
+    return cleaned
+
+
 def _run(tool: str, handler: Callable[..., Any], kwargs: dict[str, Any], cwd: Any, environ: Any) -> Any:
     """Run one handler; for a client with the world model, add its learning block to the result.
 
@@ -215,8 +231,8 @@ def _run(tool: str, handler: Callable[..., Any], kwargs: dict[str, Any], cwd: An
 
     result = handler(kwargs, cwd=cwd, environ=environ)
     context = kwargs.get("_world")
-    if not isinstance(context, Mapping):
-        return result
+    if not isinstance(context, Mapping) or not context:
+        return _without_world_relations(result)
     try:
         return attach_learning(tool, kwargs, result, context, cwd=cwd, environ=environ)
     except Exception as exc:

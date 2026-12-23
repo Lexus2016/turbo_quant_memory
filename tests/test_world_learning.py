@@ -13,6 +13,7 @@ import pytest
 from world_helpers import NODE, RULE, World, world_fixture  # noqa: F401
 
 from turbo_memory_mcp import mcp_world
+from turbo_memory_mcp.contracts import WORLD_TOOL_NAMES
 from turbo_memory_mcp.mcp_app import build_server
 from turbo_memory_mcp.mcp_world import WorldSession
 from turbo_memory_mcp.migrations import detect_status
@@ -169,6 +170,53 @@ def test_a_credential_in_a_search_query_never_becomes_a_goal(world: World) -> No
     assert files and not any(token in path.read_text(encoding="utf-8") for path in files)
 
 
+@pytest.mark.parametrize(("tool", "length"), [("semantic_search", 600), ("start_task", 2000)])
+def test_a_credential_across_the_cut_of_a_goal_is_not_stored(world: World, tool: str, length: int) -> None:
+    text = "x" * (length - 36) + " ghp_" + "a1B2" * 9
+    world(tool, **({"query": text} if tool == "semantic_search" else {"goal": text, "format": "hook"}))
+    files = [path for path in world.store.root.rglob("*") if path.is_file()]
+    assert not any("ghp_" in path.read_text(encoding="utf-8") for path in files)
+
+
+def test_the_daily_cleanup_keeps_a_busy_task_open(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    episode = world("semantic_search", query="long work") and next(iter(world.store.read_queue()["open"]))
+    other = world.session("s2")
+    real = store_module.now
+    for minutes in (20, 40, 60):
+        for module in (store_module, episodes_module):
+            monkeypatch.setattr(module, "now", lambda minutes=minutes: real() + timedelta(minutes=minutes))
+        world("semantic_search", query="more")
+    (world.store.root / ".purged").unlink(missing_ok=True)
+    other("start_task", goal="new")
+    assert world.store.read_episode(episode)["status"] == "open"
+
+
+def test_clients_without_the_model_see_no_links_into_it(world: World) -> None:
+    note = world("remember_note", title="Slot", content="publishing slots", kind="lesson")["item"]["item_id"]
+    world("update_world_model", ops=[{"op": "create", "kind": "rule", "key": "r", "content": RULE, "evidence": [f"note:{note}"]}])
+    plain = world.session("plain")
+    plain.context = {}
+    calls = {"semantic_search": {"query": "publishing slots"}, "recent_context": {}, "get_related_entities": {"uri": f"note://{note}"}}
+    for tool, kwargs in calls.items():
+        assert "world://" in json.dumps(world(tool, **kwargs)) and "world://" not in json.dumps(plain(tool, **kwargs))
+
+
+def test_a_verdict_counted_as_observation_is_not_counted_again_by_confirm(world: World) -> None:
+    world.rule()
+    world("start_task", goal="publish")
+    world("record_observation", expected="a", actual="a", element_id="slot")
+    episode = world("finish_task", outcome="success", outcome_source="check", feedback="ok")["episode_id"]
+    world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[episode])
+    assert world("get_world_element", id="slot")["element"]["confirmations"] == 2
+
+
+def test_an_element_with_a_task_type_named_confirmed_is_not_trusted(world: World) -> None:
+    from turbo_memory_mcp.world.mirror import is_trusted_row
+
+    assert is_trusted_row({"tags": ["rule", "confirmed"]})
+    assert not is_trusted_row({"tags": ["rule", "hypothesis", "confirmed"]})
+
+
 def test_long_corrections_are_shortened_or_counted_never_dropped(world: World) -> None:
     world("start_task", goal="t")
     for number in range(12):
@@ -228,6 +276,7 @@ def test_a_damaged_model_opens_no_stray_episodes(world: World) -> None:
     reader = world.session("s2")
     for _ in range(3):
         assert reader("semantic_search", query="q")["status"] == "ok"
+        assert reader("start_task", goal="q")["code"] == "model_damaged"
     assert len(world.store.list_episodes()) == before
 
 
@@ -603,8 +652,8 @@ def _names(server: Any) -> set[str]:
 def test_the_catalog_offers_the_tools_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(mcp_world.ENV_WORLD_MODEL, "0")
     assert WorldSession.from_env() is None
-    monkeypatch.setenv(mcp_world.ENV_WORLD_MODEL, "1")
-    session = WorldSession.from_env()
+    monkeypatch.delenv(mcp_world.ENV_WORLD_MODEL)
+    session = WorldSession.from_env()  # on unless a client turns it off
     assert session is not None and session.learning
     monkeypatch.setenv(mcp_world.ENV_LEARNING, "off")
     quiet = WorldSession.from_env()
@@ -620,7 +669,7 @@ def test_the_catalog_offers_the_tools_only_when_enabled(monkeypatch: pytest.Monk
 
     plain, full = build_server(dispatcher), build_server(dispatcher, world=session)
     added = _names(full) - _names(plain)
-    assert added == {"start_task", "record_observation", "finish_task", "consolidation_queue", "update_world_model",
+    assert added == set(WORLD_TOOL_NAMES) == {"start_task", "record_observation", "finish_task", "consolidation_queue", "update_world_model",
                      "get_world_element", "world_model_status", "save_procedure"}
     assert full.instructions.startswith(mcp_world.WORLD_INSTRUCTIONS) and "world model" not in plain.instructions
     assert len(mcp_world.WORLD_INSTRUCTIONS) < 2000  # clients cut instructions; this part must survive

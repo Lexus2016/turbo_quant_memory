@@ -342,6 +342,22 @@ def test_a_lost_index_or_a_damaged_version_is_reported_as_damage(world: World) -
     assert world("update_world_model", ops=[_create("slot")], episode_ids=[episode])["code"] == "model_damaged"
 
 
+@pytest.mark.parametrize("damage", ["{}", '{"kind": "rule", "version": 1, "content": {}}', '{"content": 5}'])
+def test_an_incomplete_version_harms_nothing_else(world: World, damage: str) -> None:
+    world("remember_note", title="n", content="publishing notes", kind="lesson")
+    world.rule()
+    element_id = world.rule("other")["id"]
+    world.store.version_path(element_id, 1).write_text(damage, encoding="utf-8")
+    assert world("get_world_element", id="other")["code"] == "model_damaged"
+    assert "slot" in world.session("s2")("start_task", goal="publish")["brief"]
+    assert world("semantic_search", query="publishing notes")["items"]
+
+
+def test_half_of_a_character_pair_is_refused(world: World) -> None:
+    episode = world.reviewed("x")
+    assert world("update_world_model", ops=[_create(why="bad \ud83d")], episode_ids=[episode])["code"] == "invalid_schema"
+
+
 def test_versions_a_crash_left_behind_are_not_part_of_the_model(world: World) -> None:
     element_id = world.rule()["id"]
     source = world.store.version_path(element_id, 1)
@@ -394,6 +410,6 @@ def test_a_damaged_index_is_reported_not_overwritten(world: World) -> None:
 
 def test_every_status_transition_is_defined_for_every_status() -> None:
     for kind, table in schema.TRANSITIONS.items():
-        assert schema.INITIAL_STATUS[kind] in table
+        assert (schema.DRAFT if kind == schema.KIND_PROCEDURE else schema.HYPOTHESIS) in table
         for targets in table.values():
             assert targets <= set(table)

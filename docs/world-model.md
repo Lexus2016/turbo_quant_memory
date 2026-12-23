@@ -79,7 +79,7 @@ Without hooks, a session in which the agent never calls tqmemory teaches nothing
 
 | Variable | Effect |
 | :--- | :--- |
-| `TQMEMORY_WORLD_MODEL=1` / `=0` | turns the world model and its tools on or off for this client |
+| `TQMEMORY_WORLD_MODEL=0` | turns the world model and its tools off for this client; they are on by default |
 | `TQMEMORY_LEARNING=off` | keeps the tools and briefs, stops automatic episodes and reminders |
 
 ## Limits

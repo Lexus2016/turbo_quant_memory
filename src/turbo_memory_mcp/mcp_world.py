@@ -23,8 +23,7 @@ ENV_WORLD_MODEL = "TQMEMORY_WORLD_MODEL"
 ENV_LEARNING = "TQMEMORY_LEARNING"
 _ON = frozenset({"1", "true", "yes", "on"})
 _OFF = frozenset({"0", "false", "no", "off"})
-# Off until the release passes its acceptance measurements.
-WORLD_MODEL_DEFAULT = False
+WORLD_MODEL_DEFAULT = True
 
 # Clients cut server instructions at 2-4 thousand characters, so this comes first.
 WORLD_INSTRUCTIONS = (

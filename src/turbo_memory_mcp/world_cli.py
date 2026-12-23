@@ -6,8 +6,8 @@ import argparse
 import os
 from typing import Any
 
-from .procedure_cli import EXIT_OK, _change, _guarded, _print, _world
-from .world.schema import OUTCOME_FAILURE, RETIRED, SOURCE_HUMAN
+from .procedure_cli import EXIT_OK, Refused, _change, _guarded, _print, _world
+from .world.schema import KIND_PROCEDURE, OUTCOME_FAILURE, RETIRED, SOURCE_HUMAN
 
 
 def add_parser(subparsers: Any) -> None:
@@ -77,15 +77,25 @@ def _owner_verdict(verdict: str, operation: dict[str, Any]) -> int:
     return EXIT_OK
 
 
-def _current(ref: str) -> tuple[str, int]:
+def _current(ref: str) -> tuple[str, dict[str, Any]]:
+    """The active element to change. Refused here, before the owner's verdict is written down as a fact."""
+
     world = _world()
     elements = world.read_index()
     element_id = world.resolve(elements, ref)
-    return element_id, int(elements[element_id]["version"])
+    entry = elements[element_id]
+    if entry["status"] == RETIRED:
+        raise Refused(f"{entry['key']} is already retired")
+    return element_id, entry
 
 
 def _rollback(args: argparse.Namespace) -> int:
-    element_id, version = _current(args.id)
+    element_id, entry = _current(args.id)
+    if entry["kind"] == KIND_PROCEDURE:
+        raise Refused(f"{entry['key']} is a procedure: save its older code again with save_procedure, then test it")
+    version = int(entry["version"])
+    if not 1 <= args.to < version:
+        raise Refused(f"{entry['key']} is at version {version}; --to takes an earlier one")
     _world().read_version(element_id, args.to)  # refuse an unknown version before anything is recorded
     return _owner_verdict(
         f"{args.id} is back to version {args.to}",

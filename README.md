@@ -159,16 +159,14 @@ When restoring a storage snapshot on another machine, project notes, global note
 
 ## World model: learn from finished work
 
-Off by default. Set `TQMEMORY_WORLD_MODEL=1` in the server's environment to turn it on.
-
-The agent then keeps what the project's work has proved: confirmed rules with their reasons, a map of tools and screens, and small tested programs. It builds this during ordinary work, without being asked to remember. A correction made on one task is in the brief of the next.
+The agent keeps what the project's work has proved: confirmed rules with their reasons, a map of tools and screens, and small tested programs. It builds this during ordinary work, without being asked to remember. A correction made on one task is in the brief of the next.
 
 * **Evidence first.** Only a person's or an automatic check's verdict confirms a rule. The agent's own opinion stays a hypothesis.
 * **Changes in time.** A rule that changes on a date keeps its earlier text for work dated before it.
 * **Procedures.** Repeated steps become a program that runs only after its tests pass, and again only while its code is unchanged. It runs with your rights: "tested" does not mean "safe".
 * **Your control.** `turbo-memory-mcp world list | show | rollback | retire`.
 
-It adds eight tools to the ones below. Details and limits: [docs/world-model.md](docs/world-model.md).
+On by default; `TQMEMORY_WORLD_MODEL=0` in the server's environment turns it off. Details and limits: [docs/world-model.md](docs/world-model.md).
 
 ## Automatic index maintenance
 
@@ -178,7 +176,7 @@ LanceDB keeps recent versions for seven days, so optimization can temporarily in
 
 The first full sync of a legacy table re-embeds its rows once. Later full syncs skip unchanged rows while the embedding model, backend, and backend version remain the same. Changing any of these rebuilds the vectors on the next full sync; scheduled maintenance alone does not re-embed them.
 
-## The 29 MCP tools
+## The 37 MCP tools
 
 | Group | Tools |
 | :--- | :--- |
@@ -189,6 +187,7 @@ The first full sync of a legacy table re-embeds its rows once. Later full syncs 
 | Hygiene | `lint_knowledge_base` · `health` · `self_test` · `server_info` |
 | Vault | `set_secret` · `get_secret` · `list_secrets` · `delete_secret` |
 | Workspace | `announce_work` · `finish_work` · `workspace_status` · `file_history` · `restore_file` |
+| World model | `start_task` · `record_observation` · `finish_task` · `consolidation_queue` · `update_world_model` · `save_procedure` · `get_world_element` · `world_model_status` |
 
 ## Documentation
 

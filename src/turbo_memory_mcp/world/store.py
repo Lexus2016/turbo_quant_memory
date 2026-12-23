@@ -33,11 +33,13 @@ from uuid import uuid4
 from ..file_lock import DEFAULT_LOCK_TIMEOUT_SECONDS, exclusive_file_lock
 from ..identity import _ensure_safe_id
 from .schema import (
+    CONTENT_FIELDS,
     EPISODE_RETENTION_DAYS,
     ERR_MODEL_DAMAGED,
     ERR_NOT_FOUND,
     LEARN_ROUTINE,
     LEARN_URGENT,
+    OPTIONAL_DEFAULTS,
     RETIRED,
     WORLD_FORMAT_VERSION,
     WorldError,
@@ -209,17 +211,34 @@ class WorldStore:
             raise WorldError(
                 ERR_NOT_FOUND, f"{element_id} has no version {version}", "Call get_world_element without a version."
             )
-        return record
+        kind, content = str(record.get("kind")), record.get("content")
+        fields = CONTENT_FIELDS.get(kind, {})
+        # A field added later has its default in versions written before it existed.
+        content = {**OPTIONAL_DEFAULTS.get(kind, {}), **content} if isinstance(content, dict) else {}
+        if not fields or record.get("version") != version or not content.keys() >= fields.keys():
+            raise WorldError(
+                ERR_MODEL_DAMAGED, f"version {version} of {element_id} is incomplete",
+                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or create the element anew.",
+            )
+        return {**record, "content": content}
 
-    def resolve(self, elements: Mapping[str, Mapping[str, Any]], ref: str) -> str:
-        """An element id from an id or from a key that only one kind uses."""
+    def current_content(self, elements: Mapping[str, Mapping[str, Any]], element_id: str) -> dict[str, Any]:
+        return self.read_version(element_id, int(elements[element_id]["version"]))["content"]
+
+    def resolve(self, elements: Mapping[str, Mapping[str, Any]], ref: str, *, prefer: str = "") -> str:
+        """An element id from an id or a key. If several kinds use the key, ``prefer`` and then active ones win."""
 
         text = str(ref or "").strip().removeprefix("world://")
         if text in elements:
             return text
         matches = [element_id for element_id, entry in elements.items() if entry["key"] == text.lower()]
-        if len(matches) == 1:
-            return matches[0]
+        for wanted in (
+            [item for item in matches if elements[item]["kind"] == prefer],
+            matches,
+            [item for item in matches if elements[item]["status"] != RETIRED],
+        ):
+            if len(wanted) == 1:
+                return wanted[0]
         if matches:
             raise WorldError(
                 ERR_NOT_FOUND, f"key {text!r} is used by several kinds", f"Pass one of the ids: {', '.join(matches)}."
@@ -278,10 +297,20 @@ class WorldStore:
         _write_json(self.root / "runs" / f"{_ensure_safe_id(element_id, field='element id')}.json", log)
 
     def read_code(self, element_id: str, version: int) -> bytes:
-        return self.code_path(element_id, version).read_bytes()
+        return self._read_procedure_file(self.code_path(element_id, version))
 
     def read_tests(self, element_id: str, version: int) -> bytes:
-        return self.tests_path(element_id, version).read_bytes()
+        return self._read_procedure_file(self.tests_path(element_id, version))
+
+    @staticmethod
+    def _read_procedure_file(path: Path) -> bytes:
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            raise WorldError(
+                ERR_MODEL_DAMAGED, f"{path.name} of a procedure cannot be read ({type(exc).__name__})",
+                f"Restore {path} from a backup, or save the procedure again.",
+            ) from None
 
     # ----- episodes -----
 
@@ -368,8 +397,15 @@ class WorldStore:
             if episode["status"] == "closed" and episode["id"] not in cited and parse_stamp(episode["closed_at"]) < cutoff:
                 self.episode_path(str(episode["id"])).unlink(missing_ok=True)
                 removed += 1
-        # The queue is derived. Rebuilding it here also finds episodes that a crash left open but unlisted.
+        # Rebuilding the queue also finds episodes that a crash left open but unlisted. Only the queue
+        # knows of calls that did not touch an episode's own file, so its activity times are kept.
+        active = self.read_queue()["open"]
         self.queue_path.unlink(missing_ok=True)
+        queue = self.read_queue()
+        for episode_id, last in active.items():
+            if episode_id in queue["open"]:
+                queue["open"][episode_id] = max(last, queue["open"][episode_id])
+        self.write_queue(queue)
         for session in self.list_sessions():
             if parse_stamp(session.get("last_call_at") or session["started_at"]) < cutoff:
                 self.session_path(str(session["id"])).unlink(missing_ok=True)

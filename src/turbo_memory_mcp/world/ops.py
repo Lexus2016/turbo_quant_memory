@@ -7,12 +7,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .episodes import is_trusted, set_status
+from .episodes import draft_dependents, is_trusted, set_status
 from .schema import (
     CONFIRMED,
     CONTRADICTED,
-    DEGRADED,
-    DRAFT,
     ERR_DUPLICATE_KEY,
     ERR_MISSING_EVIDENCE,
     ERR_NOT_FOUND,
@@ -23,7 +21,7 @@ from .schema import (
     MAX_LIST_ITEMS,
     OPS,
     RETIRED,
-    VERIFIED,
+    RUN_RESULTS,
     WorldError,
     check_transition,
     element_id_for,
@@ -140,7 +138,7 @@ class Batch:
         entry.pop("merged_into", None)
         if kind == KIND_PROCEDURE:
             entry.update(approval=None, consecutive_failures=0)
-            entry.setdefault("runs", {"ok": 0, "failed": 0, "unavailable": 0})
+            entry.setdefault("runs", dict.fromkeys(RUN_RESULTS, 0))
         entry["history"] = [
             *entry["history"], {"version": version, "status": status, "at": moment, "reason": reason or op},
         ][-HISTORY_LIMIT:]
@@ -176,17 +174,10 @@ class Batch:
         for record in reversed(self.versions):
             if record["id"] == element_id:
                 return record["content"]
-        return self.world.read_version(element_id, int(self.elements[element_id]["version"]))["content"]
+        return self.world.current_content(self.elements, element_id)
 
     def draft_dependents(self, rule_key: str) -> None:
-        """A procedure carries out the rules it lists; once one changes, its tests prove nothing."""
-
-        for element_id, entry in self.elements.items():
-            if entry["kind"] != KIND_PROCEDURE or entry["status"] not in {VERIFIED, DEGRADED}:
-                continue
-            if rule_key in self.content_of(element_id)["rule_keys"]:
-                set_status(entry, DRAFT, reason=f"rule {rule_key} changed")
-                self.drafted.append(element_id)
+        self.drafted.extend(draft_dependents(self.elements, rule_key, self.content_of))
 
     # ----- operations -----
 

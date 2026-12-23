@@ -108,7 +108,7 @@ def _tool_unbind_project(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -
 
 
 def _tool_self_test(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
-    return self_test_impl(cwd=cwd, environ=environ)
+    return self_test_impl(world_model=bool(kwargs.get("_world")), cwd=cwd, environ=environ)
 
 
 def server_info_impl(
@@ -180,6 +180,7 @@ def _collect_migrations_status(store: Any) -> dict[str, Any]:
 
 def self_test_impl(
     *,
+    world_model: bool = False,
     cwd: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -187,6 +188,7 @@ def self_test_impl(
     payload = build_self_test_payload(
         storage_root=str(store.storage_root),
         current_project=build_current_project_payload(project),
+        world_model=world_model,
     )
     try:
         read_probe = probe_read_path(store)

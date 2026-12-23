@@ -10,7 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import signal
 import sys
+import threading
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,8 +25,13 @@ from .world.schema import (
     EFFECTS_EXTERNAL,
     EXIT_SERVICE_UNAVAILABLE,
     KIND_PROCEDURE,
+    MAX_STREAM_BYTES,
     RETIRED,
+    RUN_FAILED,
+    RUN_OK,
+    RUN_UNAVAILABLE,
     WorldError,
+    schema_error,
 )
 
 EXIT_OK = 0
@@ -73,7 +81,18 @@ def add_parser(subparsers: Any) -> None:
     listing.set_defaults(handler=lambda args: _guarded(_list, args))
 
 
+def _stopped(signum: int, _: Any) -> None:
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 def _guarded(action: Any, args: argparse.Namespace) -> int:
+    if threading.current_thread() is threading.main_thread():
+        # A client that gives up on this command ends it with a signal. Leaving through an exception
+        # lets the runner end the procedure and remove its folder; the default action would orphan both.
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), _stopped)
     try:
         return int(action(args))
     except Refused as exc:
@@ -136,16 +155,6 @@ def _checked(answer: Mapping[str, Any]) -> dict[str, Any]:
 # ----- checks around a run -----
 
 
-def _schema_error(schema: Mapping[str, Any], value: Any) -> str | None:
-    from jsonschema import Draft202012Validator
-
-    error = next(iter(Draft202012Validator(dict(schema)).iter_errors(value)), None)
-    if error is None:
-        return None
-    where = "/".join(str(part) for part in error.absolute_path)
-    return f"{where + ': ' if where else ''}{error.message}"
-
-
 def _unmet(conditions: Sequence[Mapping[str, str]], *, given: Any, produced: Any = None) -> str | None:
     """The first condition that does not hold, in words; None when all hold."""
 
@@ -183,12 +192,12 @@ def _secrets(world: Any, names: Sequence[str]) -> dict[str, str]:
 
 
 def _check_startable(procedure: Mapping[str, Any]) -> None:
-    from .world.store import sha256_hex
+    from .world.procedures import is_intact
 
     content = procedure["content"]
-    if sha256_hex(procedure["code"]) != content["code_sha256"]:
+    if not is_intact(content, procedure["code"], procedure["tests"]):
         raise Refused(
-            f"the code of {procedure['key']} changed since it was tested; run `turbo-memory-mcp procedure test {procedure['key']}`"
+            f"the code or tests of {procedure['key']} changed since it was tested; run `turbo-memory-mcp procedure test {procedure['key']}`"
         )
     if not procedure["approved"]:
         raise Refused(
@@ -200,10 +209,10 @@ def _check_startable(procedure: Mapping[str, Any]) -> None:
 def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str, str, Any, Any]:
     """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
 
-    from .world import procedures, runner
+    from .world import runner
 
     content = procedure["content"]
-    problem = _schema_error(content["input_schema"], given)
+    problem = schema_error(content["input_schema"], given)
     if problem is not None:
         raise Refused(f"the input does not fit input_schema: {problem}")
     problem = _unmet(content["preconditions"], given=given)
@@ -214,28 +223,59 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
         secrets=_secrets(world, content["secrets"]),
     )
     if outcome.unavailable:
-        return procedures.RUN_UNAVAILABLE, outcome.failure or "", None, outcome
+        return RUN_UNAVAILABLE, outcome.failure or "", None, outcome
     if outcome.failure is not None:
-        return procedures.RUN_FAILED, outcome.failure, None, outcome
+        return RUN_FAILED, outcome.failure, None, outcome
     if outcome.stdout_truncated:
-        return procedures.RUN_FAILED, "the output is larger than 64 KB", None, outcome
+        return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
     try:
         output = json.loads(outcome.stdout)
     except ValueError:
-        return procedures.RUN_FAILED, f"stdout is not one JSON value: {outcome.stdout[:200]!r}", None, outcome
-    problem = _schema_error(content["output_schema"], output)
+        return RUN_FAILED, f"stdout is not one JSON value: {outcome.stdout[:200]!r}", None, outcome
+    problem = schema_error(content["output_schema"], output)
     if problem is not None:
-        return procedures.RUN_FAILED, f"the output does not fit output_schema: {problem}", output, outcome
+        return RUN_FAILED, f"the output does not fit output_schema: {problem}", output, outcome
     problem = _unmet(content["postconditions"], given=given, produced=output)
     if problem is not None:
-        return procedures.RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
-    return procedures.RUN_OK, "", output, outcome
+        return RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
+    return RUN_OK, "", output, outcome
 
 
 def _record(procedure: Mapping[str, Any], *, is_test: bool, result: str, detail: str, outcome: Any) -> dict[str, Any]:
-    return _change(
-        "world_procedure_record", id=procedure["id"], basis=procedure["basis"], is_test=is_test, result=result,
-        detail=detail, duration_ms=outcome.duration_ms, stdout=outcome.stdout, stderr=outcome.stderr,
+    """Store the result. The procedure has already acted, so a failure to store is reported, never raised."""
+
+    try:
+        return _change(
+            "world_procedure_record", id=procedure["id"], basis=procedure["basis"], is_test=is_test, result=result,
+            detail=detail, duration_ms=outcome.duration_ms, stdout=outcome.stdout, stderr=outcome.stderr,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"recorded": False, "status": procedure["status"], "reason": str(exc)}
+
+
+def _unrecorded(recorded: Mapping[str, Any]) -> dict[str, Any]:
+    return {} if recorded["recorded"] else {"not_recorded": recorded["reason"]}
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """JSON equality. In Python True == 1; in JSON they differ."""
+
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(_same_json(value, right[name]) for name, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(map(_same_json, left, right))
+    return bool(left == right)
+
+
+def _visible(text: str, *, keep: str = "") -> str:
+    """Text safe for a terminal: control, invisible and direction characters are shown as escapes."""
+
+    return "".join(
+        char if char in keep or (char.isprintable() and unicodedata.category(char) != "Cf")
+        else char.encode("unicode_escape").decode("ascii")
+        for char in text
     )
 
 
@@ -251,12 +291,12 @@ def _test(args: argparse.Namespace) -> int:
     _check_startable(procedure)
     cases = json.loads(procedure["tests"])
     report = []
-    worst, reason, last = procedures.RUN_OK, "", None
+    worst, reason, last = RUN_OK, "", None
     for case in cases:
         result, detail, output, outcome = _attempt(world, procedure, case["input"])
         last = outcome
-        if result == procedures.RUN_OK and output != case["expected_output"]:
-            result = procedures.RUN_FAILED
+        if result == RUN_OK and not _same_json(output, case["expected_output"]):
+            result = RUN_FAILED
             detail = (
                 f"expected {json.dumps(case['expected_output'], ensure_ascii=False)[:600]}, "
                 f"got {json.dumps(output, ensure_ascii=False)[:600]}"
@@ -265,17 +305,17 @@ def _test(args: argparse.Namespace) -> int:
         if detail:
             row["detail"] = detail
         report.append(row)
-        if result == procedures.RUN_FAILED or (result != procedures.RUN_OK and worst == procedures.RUN_OK):
+        if result == RUN_FAILED or (result != RUN_OK and worst == RUN_OK):
             worst, reason = result, f"{case['name']}: {detail}"
     recorded = _record(procedure, is_test=True, result=worst, detail=reason, outcome=last)
     _print(
         {"status": worst, "procedure": procedure["key"], "version": procedure["version"],
          "procedure_status": recorded["status"], "tests": report}
-        | ({} if recorded["recorded"] else {"not_recorded": recorded["reason"]})
+        | _unrecorded(recorded)
     )
-    if worst == procedures.RUN_UNAVAILABLE:
+    if worst == RUN_UNAVAILABLE:
         return EXIT_SERVICE_UNAVAILABLE
-    return EXIT_OK if worst == procedures.RUN_OK and recorded["recorded"] else EXIT_FAILED
+    return EXIT_OK if worst == RUN_OK and recorded["recorded"] else EXIT_FAILED
 
 
 def _read_input(argument: str) -> Any:
@@ -289,20 +329,15 @@ def _read_input(argument: str) -> Any:
         return json.loads(text)
     except OSError as exc:
         raise Refused(f"cannot read the input: {exc}") from None
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise Refused(f"the input is not JSON: {exc}") from None
-
-
-def _write_output(path: Path, output: Any) -> None:
-    try:
-        path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        raise Refused(f"the procedure succeeded, but its output cannot be written: {exc}") from None
 
 
 def _run(args: argparse.Namespace) -> int:
     from .world import procedures
 
+    # Read the input first: stdin may keep us waiting, and the checks below must describe the moment of the run.
+    given = _read_input(args.input)
     world = _world()
     procedure = procedures.load(world, args.id)
     _check_startable(procedure)
@@ -310,19 +345,35 @@ def _run(args: argparse.Namespace) -> int:
         raise Refused(
             f"{procedure['key']} is {procedure['status']}; run `turbo-memory-mcp procedure test {procedure['key']}` first"
         )
-    result, detail, output, outcome = _attempt(world, procedure, _read_input(args.input))
+    result, detail, output, outcome = _attempt(world, procedure, given)
     recorded = _record(procedure, is_test=False, result=result, detail=detail, outcome=outcome)
-    if result == procedures.RUN_OK:
-        if args.output:
-            _write_output(Path(args.output), output)
-        _print(output if args.output_only else {"status": "ok", "output": output, "duration_ms": outcome.duration_ms})
-        return EXIT_OK
-    failure = {"status": result, "message": detail, "procedure_status": recorded["status"], "stderr": outcome.stderr[-2000:]}
+    if result == RUN_OK:
+        return _deliver(args, output, {"duration_ms": outcome.duration_ms, **_unrecorded(recorded)})
+    failure = {
+        "status": result, "message": detail, "procedure_status": recorded["status"], "stderr": outcome.stderr[-2000:],
+        **_unrecorded(recorded),
+    }
     if args.output_only:
         print(json.dumps(failure, ensure_ascii=True), file=sys.stderr)
     else:
         _print(failure)
-    return EXIT_SERVICE_UNAVAILABLE if result == procedures.RUN_UNAVAILABLE else EXIT_FAILED
+    return EXIT_SERVICE_UNAVAILABLE if result == RUN_UNAVAILABLE else EXIT_FAILED
+
+
+def _deliver(args: argparse.Namespace, output: Any, details: Mapping[str, Any]) -> int:
+    """Hand over the output of a run that succeeded; it is printed even when it cannot be saved."""
+
+    problem = None
+    if args.output:
+        try:
+            Path(args.output).write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            problem = f"the procedure succeeded, but its output cannot be written: {exc}"
+    if args.output_only and problem is None:
+        _print(output)
+    else:
+        _print({"status": RUN_OK, "output": output, **details, **({"message": problem} if problem else {})})
+    return EXIT_OK if problem is None else EXIT_FAILED
 
 
 def _approve(args: argparse.Namespace) -> int:
@@ -338,8 +389,13 @@ def _approve(args: argparse.Namespace) -> int:
     if procedure["approved"]:
         print(f"{procedure['key']} version {procedure['version']} is already approved.")
         return EXIT_OK
-    print(f"Procedure:  {procedure['key']} (version {procedure['version']})")
-    print(f"Goal:       {content['goal']}")
+    if not procedures.is_intact(content, procedure["code"], procedure["tests"]):
+        raise Refused(f"the files of {procedure['key']} were edited; run `turbo-memory-mcp procedure test` on it first")
+    # The code is shown from the very bytes whose hash is approved; the file could be swapped meanwhile.
+    print(_visible(procedure["code"].decode("utf-8", errors="replace"), keep="\n\t"))
+    print("-" * 72)
+    print(f"Procedure:  {procedure['key']} (version {procedure['version']}), code above")
+    print(f"Goal:       {_visible(content['goal'])}")
     print(f"Secrets:    {', '.join(content['secrets']) or 'none'}")
     print(f"Code:       {world.code_path(procedure['id'], procedure['version'])}")
     print(f"SHA-256:    {content['code_sha256']}")

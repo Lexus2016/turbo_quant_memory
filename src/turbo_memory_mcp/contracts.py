@@ -36,6 +36,11 @@ CURRENT_TOOL_NAMES = (
     "list_projects", "select_project", "set_project_labels", "bind_project", "unbind_project",
     *PHASE_11_TOOL_NAMES[3:],
 )
+# Offered to clients with the world model on, after the tools above.
+WORLD_TOOL_NAMES = (
+    "start_task", "record_observation", "finish_task", "consolidation_queue", "update_world_model", "save_procedure",
+    "get_world_element", "world_model_status",
+)
 
 
 
@@ -506,12 +511,14 @@ def build_self_test_payload(
     *,
     storage_root: str,
     current_project: Mapping[str, Any],
+    world_model: bool = False,
 ) -> dict[str, Any]:
+    tool_names = [*CURRENT_TOOL_NAMES, *(WORLD_TOOL_NAMES if world_model else ())]
     payload = build_contract_snapshot(storage_root=storage_root, current_project=current_project)
     return {
         "status": "ok",
-        "tool_count": len(CURRENT_TOOL_NAMES),
-        "tool_names": list(CURRENT_TOOL_NAMES),
+        "tool_count": len(tool_names),
+        "tool_names": tool_names,
         "server_id": payload["server_id"],
         "package_name": payload["package_name"],
         "version": payload["version"],
@@ -607,6 +614,7 @@ __all__ = [
     "RUNTIME_COMMAND",
     "SERVER_ID",
     "TRANSPORT",
+    "WORLD_TOOL_NAMES",
     "build_contract_snapshot",
     "build_delete_secret_payload",
     "build_get_secret_missing_payload",

@@ -165,26 +165,6 @@ def build_server(
         except Exception as exc:
             return {"status": "degraded", "reason": str(exc) or type(exc).__name__}
 
-    if world is not None:
-        def _world_call(tool: str, kwargs: Mapping[str, Any]) -> Any:
-            try:
-                return _memory_call(tool, kwargs)
-            except ValueError as exc:
-                if str(exc) != f"Unknown tool: {tool}":
-                    raise
-                return {
-                    "status": "error", "code": "server_outdated",
-                    "message": "the shared tqmemory process is older than this client and has no world model",
-                    "hint": "Restart every MCP client that uses tqmemory, then retry.",
-                }
-
-        def _report_session() -> None:
-            world.client = world.client or _client_info()[0]
-            world.register(dispatcher)
-
-        mcp.on_catalog = _report_session
-        register_world_tools(mcp, _world_call)
-
     @mcp.tool()
     def health() -> dict[str, Any]:
         return _with_workspace_block(_memory_call("health", {}))
@@ -574,5 +554,25 @@ def build_server(
         The content being overwritten is kept as a new version, so the restore can be undone.
         """
         return _workspace_call(lambda ws: _restore_file(ws, path, version))
+
+    if world is not None:
+        def _world_call(tool: str, kwargs: Mapping[str, Any]) -> Any:
+            try:
+                return _memory_call(tool, kwargs)
+            except ValueError as exc:
+                if str(exc) != f"Unknown tool: {tool}":
+                    raise
+                return {
+                    "status": "error", "code": "server_outdated",
+                    "message": "the shared tqmemory process is older than this client and has no world model",
+                    "hint": "Restart every MCP client that uses tqmemory, then retry.",
+                }
+
+        def _report_session() -> None:
+            world.client = world.client or _client_info()[0]
+            world.register(dispatcher)
+
+        mcp.on_catalog = _report_session
+        register_world_tools(mcp, _world_call)
 
     return mcp

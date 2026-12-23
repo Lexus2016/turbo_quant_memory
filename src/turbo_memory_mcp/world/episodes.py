@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
 from .schema import (
     CONFIRMED,
     CONTRADICTED,
+    DEGRADED,
+    DRAFT,
     EPISODE_IDLE_SECONDS,
     ERR_EPISODE_CLOSED,
     HYPOTHESIS,
     KIND_PROCEDURE,
+    KIND_RULE,
     LEARN_NONE,
     LEARN_ROUTINE,
     LEARN_URGENT,
+    MAX_LIST_ITEMS,
     OUTCOME_FAILURE,
     OUTCOME_SOURCES,
     OUTCOME_SUCCESS,
@@ -24,6 +28,7 @@ from .schema import (
     OUTCOMES,
     RETIRED,
     TRUSTED_SOURCES,
+    VERIFIED,
     WorldError,
     check_transition,
     invalid,
@@ -229,6 +234,14 @@ def finish(
     if any(observation["element_id"] for observation in episode["observations"]):
         elements = world.read_index()
         touched, changes = judge_observations(elements, episode)
+        for change in [item for item in changes if item["status"] == CONTRADICTED]:
+            if elements[change["id"]]["kind"] == KIND_RULE:
+                changes.extend(
+                    {"id": element_id, "key": elements[element_id]["key"], "status": DRAFT}
+                    for element_id in draft_dependents(
+                        elements, change["key"], lambda element_id: world.current_content(elements, element_id)
+                    )
+                )
     world.write_episode(episode)
     enqueue(queue, episode)
     if touched:
@@ -253,7 +266,7 @@ def judge_observations(
     touched = False
     for observation in episode["observations"]:
         entry = elements.get(observation["element_id"] or "")
-        if entry is None or entry["status"] == RETIRED or entry["version"] != observation["version"]:
+        if entry is None or entry["status"] == RETIRED or entry["version"] != observation.get("version"):
             continue
         matched = observation["match"]
         if matched and not (trusted and episode["outcome"] == OUTCOME_SUCCESS):
@@ -262,6 +275,10 @@ def judge_observations(
             counter = "confirmations" if matched else "contradictions"
             entry[counter] = int(entry[counter]) + 1
             observation["counted"] = touched = True
+            # Citing this task again in confirm or contradict must not count its verdict twice.
+            reference = f"episode:{episode['id']}"
+            if reference not in entry["evidence"] and len(entry["evidence"]) < MAX_LIST_ITEMS:
+                entry["evidence"].append(reference)
         if not trusted:
             continue
         if matched:
@@ -276,6 +293,21 @@ def judge_observations(
         touched = True
         changes.append({"id": observation["element_id"], "key": entry["key"], "status": target})
     return touched, changes
+
+
+def draft_dependents(
+    elements: Mapping[str, dict[str, Any]], rule_key: str, content_of: Callable[[str], Mapping[str, Any]]
+) -> list[str]:
+    """A procedure carries out the rules it lists; once one changes, its tests prove nothing."""
+
+    drafted = []
+    for element_id, entry in elements.items():
+        if entry["kind"] == KIND_PROCEDURE and entry["status"] in {VERIFIED, DEGRADED} and (
+            rule_key in content_of(element_id)["rule_keys"]
+        ):
+            set_status(entry, DRAFT, reason=f"rule {rule_key} changed")
+            drafted.append(element_id)
+    return drafted
 
 
 def set_status(entry: dict[str, Any], target: str, *, reason: str) -> None:
@@ -296,6 +328,7 @@ __all__ = [
     "GOAL_FROM_PROMPT",
     "close_as_unknown",
     "close_session_episodes",
+    "draft_dependents",
     "finish",
     "has_mismatch",
     "is_trusted",

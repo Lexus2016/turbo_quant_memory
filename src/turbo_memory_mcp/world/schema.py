@@ -7,9 +7,8 @@ this module. Other modules import names from here and never repeat a value.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import date
 from typing import Any
 
@@ -48,7 +47,6 @@ TRANSITIONS: dict[str, dict[str, frozenset[str]]] = {
     KIND_RULE: _KNOWLEDGE_TRANSITIONS,
     KIND_PROCEDURE: _PROCEDURE_TRANSITIONS,
 }
-INITIAL_STATUS = {KIND_MAP_NODE: HYPOTHESIS, KIND_RULE: HYPOTHESIS, KIND_PROCEDURE: DRAFT}
 TRUSTED_STATUSES = frozenset({CONFIRMED, VERIFIED})
 
 NODE_TYPES = ("screen", "command", "api", "file", "service")
@@ -57,6 +55,11 @@ EFFECTS_NONE = "none"
 EFFECTS_LOCAL = "local"
 EFFECTS_EXTERNAL = "external"
 EFFECTS = (EFFECTS_NONE, EFFECTS_LOCAL, EFFECTS_EXTERNAL)
+
+RUN_OK = "ok"
+RUN_FAILED = "failed"
+RUN_UNAVAILABLE = "unavailable"
+RUN_RESULTS = (RUN_OK, RUN_FAILED, RUN_UNAVAILABLE)
 
 OUTCOME_SUCCESS = "success"
 OUTCOME_FAILURE = "failure"
@@ -110,10 +113,6 @@ ERR_EPISODE_CLOSED = "episode_closed"
 ERR_SECRET_IN_PAYLOAD = "secret_in_payload"
 ERR_NOT_FOUND = "not_found"
 ERR_MODEL_DAMAGED = "model_damaged"
-ERROR_CODES = (
-    ERR_DUPLICATE_KEY, ERR_VERSION_CONFLICT, ERR_MISSING_EVIDENCE, ERR_INVALID_SCHEMA,
-    ERR_EPISODE_CLOSED, ERR_SECRET_IN_PAYLOAD, ERR_NOT_FOUND, ERR_MODEL_DAMAGED,
-)
 
 # Fields of each kind's content. ``text`` is a required non-empty string,
 # ``texts`` a list of strings that may be empty.
@@ -204,6 +203,8 @@ def text_field(value: Any, field: str, *, required: bool = True) -> str:
     text = value.strip()
     if required and not text:
         raise invalid(f"{field} must not be empty")
+    if any("\ud800" <= char <= "\udfff" for char in text):
+        raise invalid(f"{field} holds half of a character pair", "Send valid Unicode text.")
     if len(text) > MAX_TEXT_CHARS:
         raise invalid(f"{field} is longer than {MAX_TEXT_CHARS} characters", "Keep one fact per element; shorten it.")
     return text
@@ -241,9 +242,39 @@ def _json_schema(value: Any, field: str) -> dict[str, Any]:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         raise invalid(f"{field} is not a valid JSON Schema: {exc.message}") from None
-    if "$ref" in json.dumps(schema) and re.search(r'"\$ref":\s*"(?!#)', json.dumps(schema)):
+    if any(not str(target).startswith("#") for target in _references(schema)):
         raise invalid(f"{field} may only use local '#...' references", "Inline the referenced schema.")
     return schema
+
+
+def _references(node: Any) -> Iterator[Any]:
+    if isinstance(node, Mapping):
+        for name, value in node.items():
+            if name in {"$ref", "$dynamicRef", "$recursiveRef"} and isinstance(value, str):
+                yield value
+            yield from _references(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _references(item)
+
+
+def schema_error(schema: Mapping[str, Any], value: Any) -> str | None:
+    """Why ``value`` does not fit ``schema``, or None. Never fetches a schema from anywhere."""
+
+    from jsonschema import Draft202012Validator
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+
+    try:
+        error = next(iter(Draft202012Validator(dict(schema), registry=Registry()).iter_errors(value)), None)
+    except Unresolvable as exc:
+        return f"the schema refers to {exc.ref!r}, which it does not define"
+    except RecursionError:
+        return "the schema or the value is nested without end"
+    if error is None:
+        return None
+    where = "/".join(str(part) for part in error.absolute_path)
+    return f"{where + ': ' if where else ''}{error.message}"
 
 
 def _action(value: Any, field: str) -> dict[str, Any]:

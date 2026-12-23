@@ -123,8 +123,9 @@ def start_task_impl(
         text = " ".join(str(goal or "").split())[:_MAX_GOAL_CHARS] if hook else text_field(goal, "goal")
         kind = text_field(task_type, "task_type", required=False).lower()
         budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
-        ensure_no_secrets([text, kind])
+        ensure_no_secrets([str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
         with world.lock():
+            world.read_index()  # a damaged model is refused here, before an episode is opened
             if purge_is_due(world):
                 world.purge_expired()
             session = world.read_session(str(context["session"]))
@@ -390,7 +391,7 @@ def adopt_procedure_impl(id: str, *, cwd: Any = None, environ: Any = None) -> di
 
     def action() -> dict[str, Any]:
         with world.lock():
-            batch = procedures.adopt_edited_code(world, world.resolve(world.read_index(), id))
+            batch = procedures.adopt_edited_code(world, world.resolve(world.read_index(), id, prefer=KIND_PROCEDURE))
             if batch is not None:
                 batch.commit()
         return {"adopted": batch is not None}
@@ -464,6 +465,22 @@ def _plain(element: Mapping[str, Any]) -> str:
     return search_text(element)
 
 
+def _note_use(world: WorldStore, session_id: str, element_id: str) -> None:
+    """Remember that the task in progress read an element. A statistic: a busy lock must not hold back the answer."""
+
+    current = world.read_session(session_id)["open_episode"]
+    if current is None:
+        return
+    try:
+        with world.lock(timeout=1.0):
+            if current in world.read_queue()["open"]:
+                episode = world.read_episode(current)
+                mark_used(episode, element_id)
+                world.write_episode(episode)
+    except (OSError, RuntimeError, WorldError):
+        return
+
+
 def get_world_element_impl(
     id: str, *, version: int | None = None, context: Mapping[str, Any] = _NO_SESSION,
     cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
@@ -478,16 +495,10 @@ def get_world_element_impl(
         element = {**world.element(element_id, entry, wanted), "history": entry["history"]}
         if entry["kind"] == KIND_PROCEDURE:
             shown = int(element["version"])
-            element["code"] = world.read_code(element_id, shown).decode("utf-8")
-            element["tests"] = world.read_tests(element_id, shown).decode("utf-8")
+            element["code"] = world.read_code(element_id, shown).decode("utf-8", errors="replace")
+            element["tests"] = world.read_tests(element_id, shown).decode("utf-8", errors="replace")
             element["run"] = f"{RUN_COMMAND} {entry['key']} --input input.json"
-        current = world.read_session(str(context["session"]))["open_episode"]
-        with world.lock():
-            queue = world.read_queue()
-            if current in queue["open"]:
-                episode = world.read_episode(current)
-                mark_used(episode, element_id)
-                world.write_episode(episode)
+        _note_use(world, str(context["session"]), element_id)
         return {"element": element}
 
     return _answer(action)
@@ -507,7 +518,7 @@ def world_model_status_impl(
             if not wanted or wanted in entry["task_types"]
         }
         episodes = [item for item in world.list_episodes() if not wanted or item["task_type"] == wanted]
-        judged = [item for item in episodes if is_trusted(item) and item["outcome"] != "unknown"]
+        judged = [item for item in episodes if is_trusted(item)]
         observations = [seen for item in episodes for seen in item["observations"]]
         cutoff = now() - timedelta(days=UNCONFIRMED_STALE_DAYS)
         procedure_ids = {key for key, entry in world.read_index().items() if entry["kind"] == KIND_PROCEDURE}
