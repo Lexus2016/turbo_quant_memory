@@ -1554,7 +1554,7 @@ FIELD_NAMES = (
 )
 KEY_LIKE = (
     "Qx7-mnoP88Lp-z3Vt", "Qx7@mno-88Lp", "P@ssw0rd!x", "kTqvRzmWpLsX", "9f86d081884c7d659a2feaa0", "sk_test_a8Kq2ZpL0x",
-    "AKIAMADEUP7Q2XK9", "SG.a8Kq2.Zp-L0x", "3f2b8c1e-77aa-4c0d-9b1f-0a1b2c3d4e5f",
+    "AKIAMADEUP7Q2XK9", "JNZFGIHLXWECIVVM", "SG.a8Kq2.Zp-L0x", "3f2b8c1e-77aa-4c0d-9b1f-0a1b2c3d4e5f",
 )
 ORDINARY = (
     "deploy42", "orders_v2", "studio-prod-4417", "fluid-axis-428913-k3", "us-gov-west-1", "read-only-db-a", "2026-12-31",
@@ -1593,9 +1593,10 @@ def test_a_name_adds_secrecy_to_an_ordinary_value() -> None:
 
 
 def test_a_region_in_the_vault_does_not_block_texts_about_it(shell: Shell) -> None:
-    shell.world("set_secret", name="REGION", value="us-gov-west-1")
+    for name in ("us-gov-west-1", "read-only-db-a"):
+        shell.world("set_secret", name=f"NAME_{name}", value=name)
     shell.world("set_secret", name="API", value=json.dumps({"tokens": [{"name": "ci", "token": KEY_LIKE[0], "expires_at": "2026-12-31"}]}))
-    assert shell.world("start_task", goal="move us-gov-west-1 until 2026-12-31")["status"] == "ok"
+    assert shell.world("start_task", goal="move read-only-db-a to us-gov-west-1 until 2026-12-31")["status"] == "ok"
     assert shell.world("start_task", goal=f"use {KEY_LIKE[0]}")["code"] == "secret_in_payload"
 
 
