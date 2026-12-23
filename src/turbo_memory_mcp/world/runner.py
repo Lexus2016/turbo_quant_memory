@@ -1,0 +1,381 @@
+"""Run one procedure in its own process: JSON on stdin, JSON on stdout, bounded in time and output.
+
+This is containment of accidents, not a sandbox. The code runs with the user's
+rights; what is limited is the environment it sees, how long it lives, how much
+output is kept, and that nothing it started outlives it.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any
+from urllib.parse import quote
+
+from .schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES
+from .store import sha256_hex
+
+MASK = "***"
+_CHUNK = 65_536
+_TREE_POLL_SECONDS = 0.5
+_KILL_GRACE_SECONDS = 1.0
+_LOCALE_NAMES = ("LANG", "LANGUAGE")
+# Windows cannot start a process without the first two; the others are its HOME.
+_WINDOWS_NAMES = ("SYSTEMROOT", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What a finished process did. ``failure`` is None only when it exited with 0 in time."""
+
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    stdout_truncated: bool
+    failure: str | None
+    unavailable: bool
+    duration_ms: int
+
+
+def child_environment(secrets: Mapping[str, str], environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """PATH, HOME, the locale and the declared secrets. Everything else stays with the parent."""
+
+    source = os.environ if environ is None else environ
+    names = ["PATH", "HOME", *_LOCALE_NAMES, *(name for name in source if name.startswith("LC_"))]
+    if sys.platform == "win32":
+        names.extend(_WINDOWS_NAMES)
+    return {**{name: source[name] for name in names if name in source}, **secrets}
+
+
+def _secret_forms(value: str) -> set[str]:
+    """The value as it appears raw, inside JSON, in a URL and in base64."""
+
+    forms = {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], quote(value, safe="")}
+    forms.add(base64.b64encode(value.encode("utf-8")).decode("ascii"))
+    return {form for form in forms if form}
+
+
+def mask(text: str, secrets: Iterable[str]) -> str:
+    """Replace every form of every secret, longest first so that no part of one is left behind."""
+
+    forms = {form for value in secrets for form in _secret_forms(value)}
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, MASK)
+    return text
+
+
+class _Capture(threading.Thread):
+    """Drain a pipe to its end, keeping only the first ``limit`` bytes, so a chatty child never blocks."""
+
+    def __init__(self, stream: IO[bytes], limit: int) -> None:
+        super().__init__(name="tqmemory-procedure-output", daemon=True)
+        self._stream = stream
+        self._limit = limit
+        self.kept = bytearray()
+        self.truncated = False
+        self.start()
+
+    def run(self) -> None:
+        try:
+            while chunk := os.read(self._stream.fileno(), _CHUNK):
+                room = self._limit - len(self.kept)
+                self.kept += chunk[:room]
+                self.truncated = self.truncated or len(chunk) > room
+        except (OSError, ValueError):
+            return  # the pipe was closed under us after the kill
+
+
+def _stream_text(capture: _Capture, secrets: Sequence[str]) -> str:
+    """Masked text of at most MAX_STREAM_BYTES. Masking comes first: a cut must not split a secret."""
+
+    text = mask(bytes(capture.kept).decode("utf-8", errors="replace"), secrets)
+    if capture.truncated:
+        text = _without_partial_secret(text.rstrip("\ufffd"), secrets)
+    return text.encode("utf-8")[:MAX_STREAM_BYTES].decode("utf-8", errors="ignore")
+
+
+def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
+    """Drop an ending that is the beginning of a secret: the capture stopped inside it, so mask() missed it."""
+
+    longest = 0
+    for form in {form for value in secrets for form in _secret_forms(value)}:
+        for size in range(min(len(form) - 1, len(text)), longest, -1):
+            if text.endswith(form[:size]):
+                longest = size
+                break
+    return text[: len(text) - longest]
+
+
+def execute(
+    code: bytes, code_sha256: str, payload: Any, *, timeout_s: float, secrets: Mapping[str, str],
+    cwd: Path | None = None, environ: Mapping[str, str] | None = None,
+) -> Outcome:
+    """Run ``code`` with ``payload`` on stdin and wait for it and everything it started to be gone."""
+
+    if sha256_hex(code) != code_sha256:
+        raise ValueError("the code does not match its recorded hash")
+    values = list(secrets.values())
+    folder = Path(tempfile.mkdtemp(prefix="tqm-procedure-"))
+    try:
+        # Run a private copy of the bytes just checked: the stored file could change after the check.
+        script = folder / "procedure.py"
+        script.write_bytes(code)
+        started = time.monotonic()
+        tree = _ProcessTree(
+            # -I ignores PYTHON* variables and the user's packages, -S leaves out installed ones.
+            [sys.executable, "-I", "-S", "-X", "utf8", str(script)],
+            env=child_environment(secrets, environ), cwd=cwd,
+        )
+        with tree:
+            stdout = _Capture(tree.stdout, MAX_STREAM_BYTES)
+            stderr = _Capture(tree.stderr, MAX_STREAM_BYTES)
+            feeder = threading.Thread(target=_feed, args=(tree.stdin, payload), daemon=True)
+            feeder.start()
+            exit_code = tree.wait(timeout_s)
+            tree.kill()  # on success too: a background child must not outlive the run
+            for thread in (stdout, stderr, feeder):
+                thread.join(_KILL_GRACE_SECONDS)
+            duration_ms = int((time.monotonic() - started) * 1000)
+            errors = _stream_text(stderr, values)
+            failure = None
+            if exit_code is None:
+                failure = f"timed out after {timeout_s:g} s"
+            elif exit_code != 0:
+                last = errors.strip().splitlines()[-1:] or [""]
+                failure = f"exit code {exit_code}: {last[0][:300]}"
+            return Outcome(
+                exit_code=exit_code, stdout=_stream_text(stdout, values), stderr=errors,
+                stdout_truncated=stdout.truncated, failure=failure,
+                unavailable=exit_code == EXIT_SERVICE_UNAVAILABLE, duration_ms=duration_ms,
+            )
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _feed(stream: IO[bytes], payload: Any) -> None:
+    try:
+        stream.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        stream.close()
+    except (OSError, ValueError):
+        return  # the child exited or was killed without reading its input
+
+
+class _ProcessTree:
+    """A child process and every process it starts, ended together."""
+
+    def __init__(self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None) -> None:
+        flags = 0
+        if sys.platform == "win32":
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        self._process = subprocess.Popen(
+            list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(env), cwd=cwd, start_new_session=sys.platform != "win32", creationflags=flags,
+        )
+        self._job: int | None = None
+        self._seen: dict[int, str] = {}
+        self._stop = threading.Event()
+        self._watcher: threading.Thread | None = None
+        if sys.platform == "win32":
+            self._job = _windows_job(self._process)
+        else:
+            self._watcher = threading.Thread(target=self._watch, name="tqmemory-procedure-tree", daemon=True)
+            self._watcher.start()
+
+    def __enter__(self) -> _ProcessTree:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.kill()
+        for stream in (self.stdin, self.stdout, self.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                continue
+
+    @staticmethod
+    def _pipe(stream: IO[bytes] | None) -> IO[bytes]:
+        if stream is None:
+            raise RuntimeError("the process was started without a pipe")
+        return stream
+
+    @property
+    def stdin(self) -> IO[bytes]:
+        return self._pipe(self._process.stdin)
+
+    @property
+    def stdout(self) -> IO[bytes]:
+        return self._pipe(self._process.stdout)
+
+    @property
+    def stderr(self) -> IO[bytes]:
+        return self._pipe(self._process.stderr)
+
+    def wait(self, timeout: float) -> int | None:
+        try:
+            return self._process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _watch(self) -> None:
+        """Remember descendants while their parents live: one that leaves the process group is found only so."""
+
+        while not self._stop.wait(_TREE_POLL_SECONDS):
+            self._seen.update(_descendants(self._process.pid, self._seen))
+
+    def kill(self) -> None:
+        if sys.platform == "win32":
+            _windows_kill(self._process, self._job)
+            self._job = None
+            return
+        self._stop.set()
+        self._seen.update(_descendants(self._process.pid, self._seen))
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not self._signal(sig):
+                break
+            deadline = time.monotonic() + _KILL_GRACE_SECONDS
+            while time.monotonic() < deadline and self._alive():
+                time.sleep(0.02)
+        self._process.wait()
+
+    def _alive(self) -> bool:
+        if sys.platform == "win32":
+            return self._process.poll() is None
+        self._process.poll()  # reap the leader, or its zombie keeps the group alive
+        try:
+            os.killpg(self._process.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return bool(self._stragglers())
+        return True
+
+    def _stragglers(self) -> list[int]:
+        """Known descendants outside the group that still run, told from a reused pid by their start time."""
+
+        if not self._seen:
+            return []
+        running = {pid: started for pid, _, started in _process_table()}
+        return [pid for pid, started in self._seen.items() if running.get(pid) == started and pid != self._process.pid]
+
+    def _signal(self, sig: signal.Signals) -> bool:
+        """Signal the group and the stragglers; False when nothing is left."""
+
+        if sys.platform == "win32":
+            return False
+        reached = False
+        try:
+            os.killpg(self._process.pid, sig)
+            reached = True
+        except (ProcessLookupError, PermissionError):
+            pass
+        for pid in self._stragglers():
+            try:
+                os.kill(pid, sig)
+                reached = True
+            except (ProcessLookupError, PermissionError):
+                continue
+        return reached
+
+
+def _process_table() -> list[tuple[int, int, str]]:
+    """(pid, parent pid, start time) of every process; empty where ``ps`` is missing."""
+
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    rows = []
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            rows.append((int(fields[0]), int(fields[1]), fields[2].strip()))
+    return rows
+
+
+def _descendants(root: int, known: Mapping[int, str]) -> dict[int, str]:
+    table = _process_table()
+    started = {pid: start for pid, _, start in table}
+    family = {root, *(pid for pid, start in known.items() if started.get(pid) == start)}
+    grown = True
+    while grown:
+        children = {pid for pid, parent, _ in table if parent in family} - family
+        family |= children
+        grown = bool(children)
+    return {pid: started[pid] for pid in family - {root} if pid in started}
+
+
+def _windows_job(process: subprocess.Popen[bytes]) -> int | None:
+    """Put the process into a job object that ends every member when it is closed."""
+
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits), ("IoInfo", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    limits = _ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    configured = kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    member = kernel.OpenProcess(0x0101, False, process.pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    # The interpreter needs milliseconds to start, so it cannot have a child before this assignment.
+    assigned = bool(member and configured and kernel.AssignProcessToJobObject(job, member))
+    if member:
+        kernel.CloseHandle(wintypes.HANDLE(member))
+    if not assigned:
+        kernel.CloseHandle(wintypes.HANDLE(job))
+        return None
+    return int(job)
+
+
+def _windows_kill(process: subprocess.Popen[bytes], job: int | None) -> None:
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    if job is not None:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel.TerminateJobObject(wintypes.HANDLE(job), 1)
+        kernel.CloseHandle(wintypes.HANDLE(job))
+    elif process.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
+    process.wait()
+
+
+__all__ = ["MASK", "Outcome", "child_environment", "execute", "mask"]

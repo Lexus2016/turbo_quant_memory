@@ -1,0 +1,300 @@
+"""Procedures in the model: saving a version, approving it and recording what its runs proved.
+
+Nothing here executes code. The ``procedure`` command runs it in a separate
+process and reports the result through the handlers of ``tools.world``; those
+are not in the MCP catalog, so an agent cannot simply claim that a test passed.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .episodes import mark_used, set_status
+from .ops import Batch, ensure_key_is_free, version_conflict
+from .schema import (
+    DEGRADED,
+    DRAFT,
+    EFFECTS_EXTERNAL,
+    ERR_NOT_FOUND,
+    FAILURES_TO_DEGRADE,
+    KIND_PROCEDURE,
+    KIND_RULE,
+    MAX_CODE_BYTES,
+    MAX_LIST_ITEMS,
+    RETIRED,
+    VERIFIED,
+    WorldError,
+    element_id_for,
+    invalid,
+    normalize_key,
+    text_field,
+    validate_content,
+)
+from .store import WorldStore, canonical_json, enqueue, sha256_hex, stamp
+
+RUN_OK = "ok"
+RUN_FAILED = "failed"
+RUN_UNAVAILABLE = "unavailable"
+RUN_RESULTS = (RUN_OK, RUN_FAILED, RUN_UNAVAILABLE)
+_MANIFEST_EXTRAS = ("key", "evidence", "expected_version")
+_COMPUTED = ("code_sha256", "tests_sha256")
+
+
+def check_code(code: Any) -> str:
+    """The code of a procedure: valid Python that imports only the standard library."""
+
+    if not isinstance(code, str) or not code.strip():
+        raise invalid("code must be Python source text")
+    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        raise invalid(f"code is larger than {MAX_CODE_BYTES} bytes")
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError) as exc:
+        raise invalid(f"code is not valid Python: {exc}") from None
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add("." if node.level else str(node.module).split(".")[0])
+    foreign = sorted(name for name in imported if name not in sys.stdlib_module_names)
+    if foreign:
+        raise invalid(
+            f"code imports modules outside the standard library: {', '.join(foreign)}",
+            "Use the standard library. Call an external program through subprocess and list it in preconditions.",
+        )
+    return code
+
+
+def check_tests(tests: Any) -> list[dict[str, Any]]:
+    """Test cases: an input and the exact output it must give. At least one, or nothing could be verified."""
+
+    if isinstance(tests, (str, Mapping)) or not isinstance(tests, Sequence) or not tests:
+        raise invalid("tests must be a non-empty list of {input, expected_output}")
+    if len(tests) > MAX_LIST_ITEMS:
+        raise invalid(f"a procedure holds at most {MAX_LIST_ITEMS} tests")
+    cases = []
+    for position, case in enumerate(tests):
+        if not isinstance(case, Mapping) or not {"input", "expected_output"} <= set(case) <= {
+            "name", "input", "expected_output"
+        }:
+            raise invalid(f"tests[{position}] must have input and expected_output, and may have a name")
+        name = text_field(case.get("name"), f"tests[{position}].name", required=False) or f"test {position + 1}"
+        cases.append({"name": name, "input": case["input"], "expected_output": case["expected_output"]})
+    try:
+        json.dumps(cases)
+    except (TypeError, ValueError) as exc:
+        raise invalid(f"tests must be plain JSON values: {exc}") from None
+    return cases
+
+
+def save(world: WorldStore, manifest: Any, code: Any, tests: Any) -> tuple[Batch, str]:
+    """Stage a new draft version. The caller holds the lock and commits the batch.
+
+    The code and test files are written before the batch commits; until then no
+    index entry refers to them.
+    """
+
+    if not isinstance(manifest, Mapping):
+        raise invalid("manifest must be an object")
+    source, cases = check_code(code), check_tests(tests)
+    given = {name: value for name, value in manifest.items() if name not in _MANIFEST_EXTRAS}
+    if any(name in given for name in _COMPUTED):
+        raise invalid(f"{' and '.join(_COMPUTED)} are computed by the server; leave them out")
+    batch = Batch(world)
+    evidence, _ = batch.evidence({"evidence": manifest.get("evidence")}, [])
+    key = normalize_key(manifest.get("key"))
+    element_id = element_id_for(KIND_PROCEDURE, key)
+    entry = batch.elements.get(element_id)
+    expected = manifest.get("expected_version")
+    if expected is None:
+        ensure_key_is_free(batch, KIND_PROCEDURE, key)
+    elif entry is None or entry["status"] == RETIRED:
+        raise WorldError(ERR_NOT_FOUND, f"no active procedure {key!r} to update", "Leave expected_version out.")
+    elif expected != entry["version"] or isinstance(expected, bool):
+        raise version_conflict(batch, element_id, expected)
+    content = validate_content(
+        KIND_PROCEDURE,
+        {**given, "code_sha256": sha256_hex(source.encode("utf-8")),
+         "tests_sha256": sha256_hex(canonical_json(cases).encode("utf-8"))},
+    )
+    _stage(world, batch, key, content, evidence, source, cases, op="create" if expected is None else "revise")
+    return batch, element_id
+
+
+def _stage(
+    world: WorldStore, batch: Batch, key: str, content: dict[str, Any], evidence: list[str],
+    source: str, cases: list[dict[str, Any]], *, op: str, reason: str = "",
+) -> None:
+    for rule_key in content["rule_keys"]:
+        rule = batch.elements.get(element_id_for(KIND_RULE, rule_key))
+        if rule is None or rule["status"] == RETIRED:
+            raise WorldError(
+                ERR_NOT_FOUND, f"rule_keys names {rule_key!r}, which is not an active rule",
+                "List keys of existing rules, or create the rule first.",
+            )
+    entry = batch.put_version(KIND_PROCEDURE, key, content, evidence, op=op, status=DRAFT, reason=reason)
+    element_id = element_id_for(KIND_PROCEDURE, key)
+    world.write_procedure_files(element_id, int(entry["version"]), source, cases)
+    batch.relations.extend(
+        (f"world://{element_id}", f"world://{element_id_for(KIND_RULE, rule_key)}", "implements")
+        for rule_key in content["rule_keys"]
+    )
+
+
+def adopt_edited_code(world: WorldStore, element_id: str) -> Batch | None:
+    """Turn code edited on disk into a new draft version, so a test judges exactly what would run.
+
+    Returns None when the files still match the current version.
+    """
+
+    batch = Batch(world)
+    entry = _procedure_entry(batch.elements, element_id)
+    content = batch.content_of(element_id)
+    version = int(entry["version"])
+    code, tests = world.read_code(element_id, version), world.read_tests(element_id, version)
+    if sha256_hex(code) == content["code_sha256"] and sha256_hex(tests) == content["tests_sha256"]:
+        return None
+    try:
+        source, raw_cases = code.decode("utf-8"), json.loads(tests)
+    except ValueError as exc:
+        raise invalid(f"the edited files are not readable: {exc}") from None
+    cases = check_tests(raw_cases)
+    updated = {
+        **content, "code_sha256": sha256_hex(check_code(source).encode("utf-8")),
+        "tests_sha256": sha256_hex(canonical_json(cases).encode("utf-8")),
+    }
+    _stage(world, batch, entry["key"], updated, [], source, cases, op="revise", reason="code edited on disk")
+    return batch
+
+
+def _procedure_entry(elements: Mapping[str, dict[str, Any]], element_id: str) -> dict[str, Any]:
+    entry = elements[element_id]
+    if entry["kind"] != KIND_PROCEDURE:
+        raise invalid(f"{entry['key']} is a {entry['kind']}, not a procedure")
+    if entry["status"] == RETIRED:
+        raise WorldError(ERR_NOT_FOUND, f"procedure {entry['key']} is retired", "Save it again to bring it back.")
+    return entry
+
+
+def basis_of(elements: Mapping[str, Mapping[str, Any]], element_id: str, content: Mapping[str, Any]) -> str:
+    """What a test result speaks for: this version of the procedure and of every rule it carries out."""
+
+    rules = {}
+    for rule_key in content["rule_keys"]:
+        rule = elements.get(element_id_for(KIND_RULE, rule_key))
+        rules[rule_key] = None if rule is None else [rule["version"], rule["status"]]
+    return sha256_hex(canonical_json([elements[element_id]["version"], rules]).encode("utf-8"))
+
+
+def approval_hash(element_id: str, version: int, content: Mapping[str, Any]) -> str:
+    """The owner approves one exact version: manifest, code and tests."""
+
+    return sha256_hex(canonical_json([element_id, version, dict(content)]).encode("utf-8"))
+
+
+def is_approved(element_id: str, entry: Mapping[str, Any], content: Mapping[str, Any]) -> bool:
+    if content["effects"] != EFFECTS_EXTERNAL:
+        return True
+    approval = entry.get("approval") or {}
+    return approval.get("hash") == approval_hash(element_id, int(entry["version"]), content)
+
+
+def load(world: WorldStore, ref: str) -> dict[str, Any]:
+    """Everything the runner needs to check and execute one procedure."""
+
+    elements = world.read_index()
+    element_id = world.resolve(elements, ref)
+    entry = _procedure_entry(elements, element_id)
+    version = int(entry["version"])
+    content = world.read_version(element_id, version)["content"]
+    return {
+        "id": element_id, "key": entry["key"], "version": version, "status": entry["status"], "content": content,
+        "approved": is_approved(element_id, entry, content), "basis": basis_of(elements, element_id, content),
+        "code": world.read_code(element_id, version), "tests": world.read_tests(element_id, version),
+    }
+
+
+def approve(world: WorldStore, element_id: str, version: int) -> dict[str, Any]:
+    """Record the owner's approval of the current version. The caller holds the lock."""
+
+    elements = world.read_index()
+    entry = _procedure_entry(elements, element_id)
+    if int(entry["version"]) != version:
+        raise WorldError("version_conflict", f"{entry['key']} changed while you were reading it", "Review it again.")
+    content = world.read_version(element_id, version)["content"]
+    entry["approval"] = {"hash": approval_hash(element_id, version, content), "at": stamp()}
+    entry["updated_at"] = stamp()
+    world.commit_index(elements)
+    return {"id": element_id, "key": entry["key"], "version": version, "status": entry["status"]}
+
+
+def record(
+    world: WorldStore, queue: dict[str, dict[str, Any]], *, element_id: str, basis: str, is_test: bool, result: str,
+    detail: str, duration_ms: int,
+) -> dict[str, Any]:
+    """Apply the result of a finished run or test to the procedure. The caller holds the lock."""
+
+    if result not in RUN_RESULTS:
+        raise invalid(f"result must be one of: {', '.join(RUN_RESULTS)}")
+    elements = world.read_index()
+    entry = _procedure_entry(elements, element_id)
+    content = world.read_version(element_id, int(entry["version"]))["content"]
+    if basis_of(elements, element_id, content) != basis:
+        # The procedure or one of its rules changed meanwhile: the result is about something else.
+        return {"recorded": False, "status": entry["status"], "reason": "the procedure or its rules changed during the run"}
+    entry["runs"][result] = int(entry["runs"][result]) + 1
+    entry["last_run"] = {
+        "at": stamp(), "test": is_test, "result": result, "duration_ms": duration_ms, "detail": detail[:500],
+    }
+    name = "test" if is_test else "run"
+    if result == RUN_OK:
+        entry["consecutive_failures"] = 0
+        entry["last_confirmed_at"] = stamp()
+        if is_test and entry["status"] != VERIFIED:
+            set_status(entry, VERIFIED, reason="tests passed")
+    elif result == RUN_FAILED:
+        entry["consecutive_failures"] = int(entry["consecutive_failures"]) + 1
+        if is_test and entry["status"] == VERIFIED:
+            set_status(entry, DEGRADED, reason="tests failed")
+        elif entry["status"] == VERIFIED and entry["consecutive_failures"] >= FAILURES_TO_DEGRADE:
+            set_status(entry, DEGRADED, reason=f"{FAILURES_TO_DEGRADE} {name}s failed in a row")
+    world.commit_index(elements)
+    if not is_test:
+        _note_in_episode(world, queue, element_id, entry["key"], result, detail)
+    return {"recorded": True, "status": entry["status"], "consecutive_failures": entry["consecutive_failures"]}
+
+
+def _note_in_episode(
+    world: WorldStore, queue: dict[str, dict[str, Any]], element_id: str, key: str, result: str, detail: str
+) -> None:
+    """Credit a run to the task in progress, when it is clear which one that is."""
+
+    if len(queue["open"]) != 1:
+        return
+    episode = world.read_episode(next(iter(queue["open"])))
+    mark_used(episode, element_id)
+    if result == RUN_FAILED:
+        episode["observations"].append(
+            {"element_id": element_id, "expected": f"{key} succeeds", "actual": detail[:500] or "failed",
+             "match": False, "at": stamp()}
+        )
+    episode["last_activity_at"] = stamp()
+    world.write_episode(episode)
+    enqueue(queue, episode)
+
+
+__all__ = [
+    "RUN_FAILED",
+    "RUN_OK",
+    "RUN_UNAVAILABLE",
+    "adopt_edited_code",
+    "approve",
+    "load",
+    "record",
+    "save",
+]

@@ -6,6 +6,7 @@ Layout under ``<storage_root>/projects/<project_id>/world/``::
     index.json                     state of every element: THE commit point
     elements/<id>/v<N>.json        content of one version, never edited in place
     code/<id>/v<N>.py, .tests.json procedure code and its tests
+    runs/<id>.json                 masked output of the latest run of a procedure
     episodes/<episode_id>.json     one task: evidence, not knowledge
     sessions/<session_id>.json     per-session counters of the learning loop
     queue.json                     derived: open episodes and those awaiting learning
@@ -239,6 +240,11 @@ class WorldStore:
     def write_procedure_files(self, element_id: str, version: int, code: str, tests: list[dict[str, Any]]) -> None:
         _write_text(self.code_path(element_id, version), code)
         _write_text(self.tests_path(element_id, version), canonical_json(tests))
+
+    def write_run_log(self, element_id: str, log: Mapping[str, Any]) -> None:
+        """Keep the output of the latest run only; it was masked and cut before it got here."""
+
+        _write_json(self.root / "runs" / f"{_ensure_safe_id(element_id, field='element id')}.json", log)
 
     def read_code(self, element_id: str, version: int) -> bytes:
         return self.code_path(element_id, version).read_bytes()

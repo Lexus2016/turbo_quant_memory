@@ -64,7 +64,11 @@ from .tools.world import (
     _tool_consolidation_queue,
     _tool_finish_task,
     _tool_get_world_element,
+    _tool_procedure_adopt,
+    _tool_procedure_approve,
+    _tool_procedure_record,
     _tool_record_observation,
+    _tool_save_procedure,
     _tool_start_task,
     _tool_update_world_model,
     _tool_world_model_status,
@@ -143,9 +147,14 @@ TOOL_HANDLERS: dict[str, Callable[..., Any]] = {
     "finish_task": _tool_finish_task,
     "consolidation_queue": _tool_consolidation_queue,
     "update_world_model": _tool_update_world_model,
+    "save_procedure": _tool_save_procedure,
     "get_world_element": _tool_get_world_element,
     "world_model_status": _tool_world_model_status,
-    # Called by the server itself; the MCP catalog does not offer them.
+    # Called by the server itself and by the `procedure` command. The MCP catalog does not
+    # offer them: an agent has no tool to approve a procedure or to report a passed test.
+    "world_procedure_adopt": _tool_procedure_adopt,
+    "world_procedure_approve": _tool_procedure_approve,
+    "world_procedure_record": _tool_procedure_record,
     "world_session_start": _tool_world_session_start,
     "world_session_end": _tool_world_session_end,
 }

@@ -404,7 +404,7 @@ def test_the_catalog_offers_the_tools_only_when_enabled(monkeypatch: pytest.Monk
     plain, full = build_server(dispatcher), build_server(dispatcher, world=session)
     added = _names(full) - _names(plain)
     assert added == {"start_task", "record_observation", "finish_task", "consolidation_queue", "update_world_model",
-                     "get_world_element", "world_model_status"}
+                     "get_world_element", "world_model_status", "save_procedure"}
     assert full.instructions.startswith(mcp_world.WORLD_INSTRUCTIONS) and "world model" not in plain.instructions
     assert len(mcp_world.WORLD_INSTRUCTIONS) < 2000  # clients cut instructions; this part must survive
 

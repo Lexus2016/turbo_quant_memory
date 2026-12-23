@@ -14,6 +14,7 @@ from typing import Any
 
 from ..dispatch_common import _sync_with_warning, build_runtime_context
 from ..index_sync import _sync_world_change
+from ..world import procedures
 from ..world.brief import RUN_COMMAND
 from ..world.episodes import (
     GOAL_EXPLICIT,
@@ -343,6 +344,82 @@ def update_world_model_impl(
     return _answer(action)
 
 
+def save_procedure_impl(
+    manifest: Mapping[str, Any], code: str, tests: Sequence[Mapping[str, Any]], *,
+    context: Mapping[str, Any] = _NO_SESSION, cwd: Path | str | None = None, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Store a new draft version of a procedure. Only `procedure test` can verify it."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        ensure_no_secrets([manifest, code, tests])
+        with world.lock():
+            batch, element_id = procedures.save(world, manifest, code, tests)
+            batch.commit()
+            session = world.read_session(str(context["session"]))
+            entry = batch.elements[element_id]
+            session["given"][element_id] = f"{entry['version']}:{entry['status']}"
+            world.write_session(session)
+        answer = {
+            "procedure_id": element_id, "key": entry["key"], "version": entry["version"], "state": entry["status"],
+            "next": f"turbo-memory-mcp procedure test {entry['key']}",
+        }
+        warning = _sync_with_warning(lambda: _sync_world_change(world.memory, [element_id]))
+        return answer if warning is None else {**answer, "warning": warning}
+
+    return _answer(action)
+
+
+def adopt_procedure_impl(id: str, *, cwd: Any = None, environ: Any = None) -> dict[str, Any]:
+    """Register code edited on disk as a new draft before it is tested. For the CLI only."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        with world.lock():
+            batch = procedures.adopt_edited_code(world, world.resolve(world.read_index(), id))
+            if batch is not None:
+                batch.commit()
+        return {"adopted": batch is not None}
+
+    return _answer(action)
+
+
+def approve_procedure_impl(id: str, version: int, *, cwd: Any = None, environ: Any = None) -> dict[str, Any]:
+    """Record the owner's approval of one version. For the CLI only, which asks at an interactive terminal."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        with world.lock():
+            return {"approved": procedures.approve(world, id, version)}
+
+    return _answer(action)
+
+
+def record_run_impl(
+    id: str, *, basis: str, is_test: bool, result: str, detail: str, duration_ms: int, stdout: str, stderr: str,
+    cwd: Any = None, environ: Any = None,
+) -> dict[str, Any]:
+    """Apply the result of a run the CLI made. For the CLI only: agents have no tool to report one."""
+
+    world = _world(cwd, environ)
+
+    def action() -> dict[str, Any]:
+        with world.lock():
+            queue = world.read_queue()
+            answer = procedures.record(
+                world, queue, element_id=id, basis=basis, is_test=is_test, result=result, detail=detail,
+                duration_ms=duration_ms,
+            )
+            world.write_queue(queue)
+            world.write_run_log(id, {"at": stamp(), "test": is_test, "result": result, "stdout": stdout, "stderr": stderr})
+        return answer
+
+    return _answer(action)
+
+
 def _similar_elements(world: WorldStore, created: Sequence[str]) -> list[dict[str, Any]]:
     """Existing elements close to the new ones: candidates for a merge. Advice only, so a failure is silent."""
 
@@ -549,6 +626,28 @@ def _tool_consolidation_queue(kwargs: Mapping[str, Any], *, cwd: Any, environ: A
 def _tool_update_world_model(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
     return update_world_model_impl(
         kwargs["ops"], episode_ids=kwargs.get("episode_ids"), context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_save_procedure(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return save_procedure_impl(
+        kwargs["manifest"], kwargs["code"], kwargs["tests"], context=_context(kwargs), cwd=cwd, environ=environ,
+    )
+
+
+def _tool_procedure_adopt(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return adopt_procedure_impl(str(kwargs["id"]), cwd=cwd, environ=environ)
+
+
+def _tool_procedure_approve(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return approve_procedure_impl(str(kwargs["id"]), int(kwargs["version"]), cwd=cwd, environ=environ)
+
+
+def _tool_procedure_record(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
+    return record_run_impl(
+        str(kwargs["id"]), basis=str(kwargs["basis"]), is_test=bool(kwargs["is_test"]), result=str(kwargs["result"]),
+        detail=str(kwargs["detail"]), duration_ms=int(kwargs["duration_ms"]), stdout=str(kwargs["stdout"]),
+        stderr=str(kwargs["stderr"]), cwd=cwd, environ=environ,
     )
 
 

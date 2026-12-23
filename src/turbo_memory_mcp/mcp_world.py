@@ -171,6 +171,20 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
         return call("update_world_model", {"ops": ops, "episode_ids": episode_ids})
 
     @mcp.tool()
+    def save_procedure(manifest: dict[str, Any], code: str, tests: list[dict[str, Any]]) -> dict[str, Any]:
+        """Store repeatable work as a program; it stays a draft until `turbo-memory-mcp procedure test <key>` passes.
+
+        manifest: {key, goal, input_schema, output_schema, effects: none|local|external, evidence: ["episode:<id>"],
+        rule_keys?: [rules it carries out], preconditions?: [{"program": "ffmpeg"} | {"file": path} | {"input_file": field}],
+        postconditions?: [{"file": path} | {"output_file": field}], secrets?: [vault names, given as environment
+        variables], timeout_s? (60, at most 600), expected_version? (to replace a version)}.
+        code: Python, standard library only. Reads one JSON value from stdin, prints one JSON value to stdout, exits 0;
+        exit 75 means an outside service is unavailable. It gets only PATH, HOME, the locale and its secrets.
+        tests: [{input, expected_output}]; take real cases that a person or a check accepted.
+        """
+        return call("save_procedure", {"manifest": manifest, "code": code, "tests": tests})
+
+    @mcp.tool()
     def get_world_element(id: str, version: int | None = None) -> dict[str, Any]:
         """One element by id or key: full content, evidence and history; for a procedure also its code and tests."""
         return call("get_world_element", {"id": id, "version": version})
