@@ -292,6 +292,10 @@ def build_semantic_item_payload(item: Mapping[str, Any]) -> dict[str, Any]:
         payload["promoted_from"] = dict(item["promoted_from"])
     if "relations" in item:
         payload["relations"] = list(item["relations"])
+    if item.get("element_kind"):
+        # The key points of a world element are its whole text, and get_world_element knows the rest.
+        for name in ("project_id", "project_name", "source_path", "heading_path", "compressed_summary", "relations"):
+            payload.pop(name, None)
     return payload
 
 

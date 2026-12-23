@@ -572,6 +572,21 @@ def test_at_equal_relevance_trusted_elements_rank_above_hypotheses(world: World)
     assert items[0]["element_status"] == "confirmed"
 
 
+def test_answers_leave_out_bookkeeping_unless_all_of_it_is_asked_for(world: World) -> None:
+    world.rule()
+    for number in range(5):
+        world("update_world_model", episode_ids=[world.reviewed("again")], ops=[
+            {"op": "revise", "key": "slot", "expected_version": number + 1, "content": {"then": f"publish at {number}:00"}}])
+    short = world("get_world_element", id="slot")["element"]
+    whole = world("get_world_element", id="slot", full=True)["element"]
+    assert (len(short["evidence"]), short["evidence_total"], len(short["history"]), short["history_total"]) == (3, 6, 3, 6)
+    assert short["history"][-1]["version"] == 6 and short["content"] == whole["content"]
+    assert len(whole["evidence"]) == len(whole["history"]) == 6 and "evidence_total" not in whole and whole["created_at"]
+    card = world("semantic_search", query="publishing to TikTok", source_filter="world")["items"][0]
+    assert "source_path" not in card and any("publish at 4:00" in line for line in card["key_points"])
+    assert any(line.startswith("Check: ") for line in card["key_points"])
+
+
 def test_retired_elements_leave_the_search(world: World) -> None:
     element_id = world.rule()["id"]
     episode = world.reviewed("drop it")

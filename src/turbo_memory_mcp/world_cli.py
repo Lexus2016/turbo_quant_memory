@@ -54,7 +54,7 @@ def _list(args: argparse.Namespace) -> int:
 
 
 def _show(args: argparse.Namespace) -> int:
-    _print(_change("get_world_element", id=args.id, version=args.version)["element"])
+    _print(_change("get_world_element", id=args.id, version=args.version, full=True)["element"])
     return EXIT_OK
 
 

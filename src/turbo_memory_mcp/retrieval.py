@@ -356,6 +356,7 @@ def _decorate_candidate(
             payload.update(card_fields(store.resolve_project_item(str(candidate["item_id"]))))
         except (OSError, ValueError, KeyError):
             return None  # retired or unreadable since it was indexed
+        payload["key_points"] = str(candidate["content_summary_seed"]).splitlines()
 
     # Construct URI for relations lookup and fetch related entities
     uri: str

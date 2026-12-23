@@ -65,6 +65,8 @@ _NO_SESSION = {"session": "direct", "client": None, "learning": True}
 FORMATS = ("json", "hook")
 _SIMILAR_SCORE = 0.82
 _MAX_GOAL_CHARS = 2000
+_BOOKKEEPING = frozenset({"title", "created_at", "updated_at", "consecutive_failures"})
+_RECENT = 3
 _LEFT_OUT_HINT = (
     "The procedure ignores these confirmed rules. If its result depends on them, add them now to its code, tests and "
     "rule_keys (save_procedure with expected_version, edits, add_tests); otherwise every later task has to check them by hand."
@@ -494,6 +496,18 @@ def _plain(element: Mapping[str, Any]) -> str:
     return search_text(element)
 
 
+def _compact(element: Mapping[str, Any]) -> dict[str, Any]:
+    """An element without its bookkeeping: an agent carries every answer through the rest of its session."""
+
+    short = {name: value for name, value in element.items() if name not in _BOOKKEEPING}
+    short["content"] = {name: value for name, value in element["content"].items() if not name.endswith("_sha256")}
+    for name in ("evidence", "history"):
+        if len(element[name]) > _RECENT:
+            short[name] = element[name][-_RECENT:]
+            short[f"{name}_total"] = len(element[name])
+    return short
+
+
 def _note_use(world: WorldStore, session_id: str, element_id: str) -> None:
     """Remember that the task in progress read an element. A statistic: a busy lock must not hold back the answer."""
 
@@ -532,7 +546,7 @@ def get_world_element_impl(
                 element["code"] = "left out; full=true shows code and tests, needed only to change them"
             element["run"] = f"{cli_command()} procedure run {entry['key']} --input input.json"
         _note_use(world, str(context["session"]), element_id)
-        return {"element": element}
+        return {"element": element if full else _compact(element)}
 
     return _answer(action)
 

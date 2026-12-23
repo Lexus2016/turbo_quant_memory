@@ -113,11 +113,13 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _print(payload: Any) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    """Indented for a person at a terminal, on one line for an agent, which pays for every space."""
+
+    indent = 2 if sys.stdout.isatty() else None
     try:
-        sys.stdout.write(text)
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=indent) + "\n")
     except UnicodeEncodeError:  # a console without UTF-8
-        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.write(json.dumps(payload, indent=indent) + "\n")
 
 
 def _world() -> Any:

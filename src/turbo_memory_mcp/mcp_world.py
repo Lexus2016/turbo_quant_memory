@@ -199,7 +199,7 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
 
     @mcp.tool()
     def get_world_element(id: str, version: int | None = None, full: bool = False) -> dict[str, Any]:
-        """One element by id or key: content, evidence, history. full=true adds a procedure's code and tests."""
+        """One element by id or key: content, latest evidence and history. full=true: all of it, and a procedure's code and tests."""
         return call("get_world_element", {"id": id, "version": version, "full": full})
 
     @mcp.tool()
