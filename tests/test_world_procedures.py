@@ -1276,20 +1276,27 @@ def test_an_ordinary_number_in_the_vault_does_not_break_results(shell: Shell) ->
     assert shell("run", "double", "--input", '{"n": 50000}')[1]["output"] == {"result": 100000}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
-def test_output_keeps_mode_links_and_read_only_files(shell: Shell) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and devices")
+def test_output_keeps_the_mode_and_follows_links(shell: Shell) -> None:
     shell.save()
-    private, link, locked = Path("private.json"), Path("link.json"), Path("locked.json")
-    for path, mode in ((private, 0o600), (locked, 0o444)):
-        path.write_text("before", encoding="utf-8")
-        path.chmod(mode)
+    private, link = Path("private.json"), Path("link.json")
+    private.write_text("before", encoding="utf-8")
+    private.chmod(0o600)
     link.symlink_to(private)
     assert shell("run", "double", "--input", '{"n": 1}', "--output", "link.json")[0] == 0
     assert link.is_symlink() and private.stat().st_mode & 0o777 == 0o600
     assert json.loads(private.read_text(encoding="utf-8")) == {"result": 2}
+    assert shell("run", "double", "--input", '{"n": 1}', "--output", "/dev/null")[0] == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="nothing is read-only for root")
+def test_output_does_not_replace_a_read_only_file(shell: Shell) -> None:
+    shell.save()
+    locked = Path("locked.json")
+    locked.write_text("before", encoding="utf-8")
+    locked.chmod(0o444)
     code, answer = shell("run", "double", "--input", '{"n": 1}', "--output", "locked.json")
     assert code == 1 and "read-only" in answer["message"] and locked.read_text(encoding="utf-8") == "before"
-    assert shell("run", "double", "--input", '{"n": 1}', "--output", "/dev/null")[0] == 0
 
 
 def test_long_secrets_do_not_slow_down_cut_output() -> None:
