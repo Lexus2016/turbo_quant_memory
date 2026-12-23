@@ -59,7 +59,7 @@ _NOTES_HEADER = (
     "or wrong, save it as a rule:"
 )
 _OVERFLOW_HEADER = "NOT SHOWN (get_world_element):"
-_APPLIED_HEADER = "APPLIED BY THE PROCEDURES ABOVE (already in their results; do not read or check them by hand):"
+_APPLIED_HEADER = "APPLIED BY THE PROCEDURES (already in their results; do not read or check them by hand):"
 # What an overflowing brief keeps free for the list of what it left out.
 _OVERFLOW_SHARE = 0.2
 _RELEVANT_SCORE = 0.25
@@ -72,6 +72,17 @@ _FEEDBACK_LIMITS = (_MAX_FEEDBACK_CHARS, 350, 160, 80)
 _CORRECTION_SHARE = 0.6
 
 
+def _span(item: Mapping[str, Any]) -> str:
+    return f"from {item['since']} to before {item['until']}" if "since" in item else f"before {item['until']}"
+
+
+def _period_text(item: Mapping[str, Any]) -> str:
+    text = f"when {item['when']}: {item['then']}" if "when" in item else str(item["then"])
+    if "exceptions" in item:
+        text += f" (except {'; '.join(item['exceptions'])})" if item["exceptions"] else " (without exceptions)"
+    return f"{text} (check: {item['acceptance']})" if "acceptance" in item else text
+
+
 def dated_text(content: Mapping[str, Any]) -> str:
     """Since when a rule holds and what held before; empty for a rule without a date.
 
@@ -80,7 +91,7 @@ def dated_text(content: Mapping[str, Any]) -> str:
 
     if not content["effective_from"]:
         return ""
-    before = "".join(f"; dated before {item['until']}: {item['then']}" for item in content["earlier"])
+    before = "".join(f"; dated {_span(item)}: {_period_text(item)}" for item in content["earlier"])
     return f" [for work dated from {content['effective_from']}{before}]"
 
 

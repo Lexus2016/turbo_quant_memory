@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import sys
@@ -222,6 +223,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
 
     from .world import runner
+    from .world.secret_guard import vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -232,7 +234,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
         raise Refused(f"a precondition does not hold: {problem}")
     outcome = runner.execute(
         procedure["code"], content["code_sha256"], given, timeout_s=content.get("timeout_s", DEFAULT_TIMEOUT_S),
-        secrets=_secrets(world, content["secrets"]),
+        secrets=_secrets(world, content["secrets"]), also_masked=vault_values(world).values(),
     )
     if outcome.unavailable:
         return RUN_UNAVAILABLE, outcome.failure or "", None, outcome
@@ -242,7 +244,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
         return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
     try:
         output = json.loads(outcome.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return RUN_FAILED, f"stdout is not one JSON value: {outcome.stdout[:200]!r}", None, outcome
     problem = schema_error(content["output_schema"], output)
     if problem is not None:
@@ -360,8 +362,13 @@ def _run(args: argparse.Namespace) -> int:
     if procedure["untested"]:
         report = _run_tests(world, procedure)
         if report["procedure_status"] != VERIFIED:
-            _print({**report, "message": "the tests of this new version did not pass, so it was not run"})
-            return EXIT_SERVICE_UNAVAILABLE if report["status"] == RUN_UNAVAILABLE else EXIT_REFUSED
+            away = report["status"] == RUN_UNAVAILABLE
+            message = (
+                "an outside service was unavailable while this new version was tested, so it was not run; try again later"
+                if away else "the tests of this new version did not pass, so it was not run"
+            )
+            _print({**report, "message": message})
+            return EXIT_SERVICE_UNAVAILABLE if away else EXIT_REFUSED
     elif procedure["status"] in {DRAFT, DEGRADED}:
         raise Refused(
             f"{procedure['key']} is {procedure['status']}: it failed or a rule it applies changed. Correct it with "
@@ -382,13 +389,28 @@ def _run(args: argparse.Namespace) -> int:
     return EXIT_SERVICE_UNAVAILABLE if result == RUN_UNAVAILABLE else EXIT_FAILED
 
 
+def _write_whole(path: Path, data: bytes) -> None:
+    """Replace a file at once, so that a full disk cannot leave it empty."""
+
+    target = path.resolve()
+    if target.exists() and not target.is_file():
+        target.write_bytes(data)  # a device or a pipe; a folder raises
+        return
+    part = target.with_name(f".{target.name}.{os.getpid()}.part")
+    try:
+        part.write_bytes(data)
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def _deliver(args: argparse.Namespace, output: Any, details: Mapping[str, Any]) -> int:
     """Hand over the output of a run that succeeded; it is printed even when it cannot be saved."""
 
     problem = None
     if args.output:
         try:
-            Path(args.output).write_bytes(_json_bytes(output))
+            _write_whole(Path(args.output), _json_bytes(output))
         except (OSError, ValueError) as exc:
             problem = f"the procedure succeeded, but its output cannot be written: {exc}"
     if args.output_only and problem is None:

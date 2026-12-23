@@ -827,9 +827,9 @@ def test_a_saved_procedure_is_changed_by_its_difference(shell: Shell) -> None:
         manifest = {"key": "double", "expected_version": version, "evidence": evidence, **parts.pop("manifest", {})}
         return world("save_procedure", manifest=manifest, **parts)
 
-    for bad in ([{"old": "absent", "new": ""}], [{"old": "n", "new": "m"}], [{"old": "", "new": "x"}], "text", [{"old": 1, "new": 2}]):
+    for bad in ([{"old": "absent", "new": ""}], [{"old": "n", "new": "m"}], [{"old": "", "new": "x"}], [{"old": "ss", "new": "x"}], "text", [{"old": 1, "new": 2}]):
         assert change(1, edits=bad)["code"] == "invalid_schema"
-    assert change(1, edits=[], code=DOUBLE)["code"] == "invalid_schema"
+    assert change(1, edits=[{"old": "* 2", "new": "* 3"}], code=DOUBLE)["code"] == "invalid_schema"
     saved = change(1, edits=[{"old": "* 2", "new": "* 3"}], manifest={"goal": "triple"},
                    tests=[{"input": {"n": 2}, "expected_output": {"result": 6}}],
                    add_tests=[{"input": {"n": 3}, "expected_output": {"result": 9}}])
@@ -866,7 +866,7 @@ def test_the_brief_divides_the_work_between_the_procedure_and_the_agent(shell: S
     assert "a long story" not in brief and "applied-0: WHEN" not in brief
     if budget >= 500:
         assert "THAT NO PROCEDURE APPLIES" in brief and "THEN ask the editor by hand" in brief
-        assert "APPLIED BY THE PROCEDURES ABOVE" in brief and f"APPLIES {', '.join(keys)}" in brief
+        assert "APPLIED BY THE PROCEDURES" in brief and f"APPLIES {', '.join(keys)}" in brief
     if budget == 250:
         later = world.session("s2")("start_task", goal="double a number")["brief"]
         assert all(f"- {key}: " in later or f" {key}: " in later for key in keys)  # cut then, so named now
@@ -1059,3 +1059,139 @@ def test_the_brief_names_a_command_that_reaches_this_installation(monkeypatch: p
         monkeypatch.setattr("shutil.which", lambda _name, found=found: found)
         assert expected in cli_command()
     cli_command.cache_clear()
+
+
+def test_a_retested_procedure_still_follows_its_rules(shell: Shell) -> None:
+    world = shell.world
+    for key in ("first", "second"):
+        world.rule(key)
+    shell.save(rule_keys=["first", "second"])
+    shell("test", "double")
+
+    def change(key: str, version: int) -> dict[str, Any]:
+        return dict(world("update_world_model", episode_ids=[world.reviewed("moved")], ops=[
+            {"op": "revise", "key": key, "expected_version": version, "content": {"then": f"text {version}"}}]))
+
+    for key, version in (("first", 1), ("first", 2), ("second", 1)):
+        assert [item["key"] for item in change(key, version)["procedures_to_retest"]] == ["double"]
+        assert shell.status() == "draft" and shell("run", "double", "--input", '{"n": 1}')[0] == 2
+        assert shell("test", "double")[0] == 0 and shell.status() == "verified"
+
+
+def test_an_outage_during_the_first_test_is_no_verdict(shell: Shell) -> None:
+    Path("mode").write_text("away")
+    shell.save(code=FLAKY)
+    code, answer = shell("run", "double", "--input", '{"n": 1}')
+    assert code == EXIT_SERVICE_UNAVAILABLE and "unavailable" in answer["message"]
+    assert "- double:" in shell.world.session("s2")("start_task", goal="double a number")["brief"]
+    Path("mode").write_text("ok")
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 0
+
+
+def test_a_vault_value_the_procedure_found_elsewhere_is_masked_too(shell: Shell) -> None:
+    secret = "Tr0ub4dor&3"
+    shell.world("set_secret", name="DB_PASSWORD", value=secret)
+    Path(".env").write_text(secret, encoding="utf-8")
+    shell.save(code="import pathlib, sys\nsys.exit('cannot log in with ' + pathlib.Path('.env').read_text())\n")
+    shell.world("start_task", goal="double")
+    answers = [shell("test", "double"), shell("list"), shell.world("consolidation_queue"),
+               shell.world.session("s2")("start_task", goal="double")]
+    assert secret not in repr(answers) and "cannot log in with ***" in repr(answers)
+    for path in shell.world.store.root.rglob("*"):
+        assert not path.is_file() or secret.encode() not in path.read_bytes()
+
+
+def test_the_vault_check_stays_fast_for_many_strings(shell: Shell) -> None:
+    for number in range(10):
+        shell.world("set_secret", name=f"URL_{number}", value=f"postgres://user{number}:p@ss/w'rd<{number}>@db:5432/x")
+    tests = [{"name": f"t{n}", "input": {"n": n, "rows": [f"row {n} {k}" for k in range(20)]}, "expected_output": {"result": n * 2}}
+             for n in range(20)]
+    began = time.monotonic()
+    assert shell.save(tests=tests)["state"] == "draft"
+    assert time.monotonic() - began < 3  # it took ten seconds when every string built the forms anew
+
+
+def test_an_edit_that_completes_a_secret_is_refused(shell: Shell) -> None:
+    shell.world("set_secret", name="DB_PASSWORD", value="Tr0ub4dor&3")
+    shell.save(code=DOUBLE + "# Tr0ub4 END\n")
+    manifest = {"key": "double", "expected_version": 1, "evidence": [f"episode:{shell.world.reviewed('x')}"]}
+    answer = shell.world("save_procedure", manifest=manifest, edits=[{"old": " END", "new": "dor&3"}])
+    assert answer["code"] == "secret_in_payload"
+
+
+@pytest.mark.parametrize(("stored", "sent"), [("48151623", 48151623), ("two words9!", "two\nwords9!")])
+def test_a_secret_is_recognized_as_a_number_and_across_a_line_break(shell: Shell, stored: str, sent: Any) -> None:
+    shell.world("set_secret", name="PIN", value=stored)
+    schema: dict[str, Any] = {}
+    answer = shell.save(input_schema=schema, tests=[{"input": {"v": sent, "n": 1}, "expected_output": {"result": 2}}])
+    assert answer["code"] == "secret_in_payload"
+
+
+def test_a_region_name_in_the_vault_does_not_stop_learning(shell: Shell) -> None:
+    shell.world("set_secret", name="REGION", value="us-east-1")
+    assert shell.world.rule(then="deploy to us-east-1")["status"] == "confirmed"
+
+
+def test_more_ways_to_print_a_secret_are_masked() -> None:
+    import base64
+    import shlex
+
+    secret = "it's<a>&b/c?~~"
+    encoded = base64.b64encode(b"\xff\xfe??>>" + secret.encode()).decode()
+    for text in ("it&#39;s&lt;a&gt;&amp;b/c?~~", "it&apos;s&lt;a&gt;&amp;b/c?~~", "it's\\u003ca\\u003e\\u0026b/c?~~", shlex.quote(secret)):
+        assert "a&b" not in runner.mask(text, [secret]) and runner.MASK in runner.mask(text, [secret]), text
+    whole = base64.b64encode(secret.encode()).decode().replace("/", "\\/")
+    assert runner.mask(whole, [secret]) == runner.MASK and encoded
+
+
+def test_a_failed_write_keeps_the_old_file(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    shell.save()
+    Path("out.json").write_text("before", encoding="utf-8")
+
+    def full(self: Path, _data: bytes) -> int:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_bytes", full)
+        patch.setattr(runner, "execute", lambda *_, **__: runner.Outcome(0, '{"result": 4}', "", False, None, False, 1))
+        code, answer = shell("run", "double", "--input", '{"n": 2}', "--output", "out.json")
+    assert code == 1 and answer["output"] == {"result": 4} and "disk full" in answer["message"]
+    assert Path("out.json").read_text(encoding="utf-8") == "before" and not list(Path().glob(".out.json*"))
+
+
+def test_very_deep_output_is_a_recorded_failure(shell: Shell) -> None:
+    shell.save(code="print('[' * 20000 + ']' * 20000)\n", output_schema={}, tests=[{"input": {"n": 1}, "expected_output": 1}])
+    code, report = shell("test", "double")
+    assert code == 1 and report["status"] == "failed" and "not_recorded" not in report
+
+
+def test_added_tests_get_their_own_names_and_empty_lists_mean_nothing(shell: Shell) -> None:
+    first = [f"episode:{shell.world.reviewed('ok')}"]
+    assert shell.world("save_procedure", manifest=_manifest(evidence=first), code=DOUBLE, tests=CASES, edits=[], add_tests=[])["version"] == 1
+    shell("test", "double")
+    manifest = {"key": "double", "expected_version": 1, "evidence": [f"episode:{shell.world.reviewed('x')}"]}
+    assert shell.world("save_procedure", manifest=manifest, add_tests=CASES)["version"] == 2
+    element = shell.world("get_world_element", id="double", full=True)["element"]
+    assert [case["name"] for case in json.loads(element["tests"])] == ["test 1", "test 2"]
+    assert element["last_run"] is None and element["last_confirmed_at"] is None  # they were about version 1
+
+
+def test_unreadable_stored_tests_are_reported(shell: Shell) -> None:
+    saved = shell.save()
+    shell.world.store.tests_path(saved["procedure_id"], 1).write_text("[", encoding="utf-8")
+    manifest = {"key": "double", "expected_version": 1, "evidence": [f"episode:{shell.world.reviewed('x')}"]}
+    assert "tests" in shell.world("save_procedure", manifest=manifest, edits=[{"old": "* 2", "new": "* 3"}])["message"]
+
+
+def test_a_copied_launcher_is_recognized(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """uv copies the launcher on Windows instead of linking it."""
+    from turbo_memory_mcp.world import command
+
+    scripts, elsewhere = tmp_path / "tool", tmp_path / "bin"
+    for folder, text in ((scripts, "launcher"), (elsewhere, "launcher")):
+        folder.mkdir()
+        (folder / "turbo-memory-mcp").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(scripts / "python"))
+    assert command._leads_here(elsewhere / "turbo-memory-mcp")
+    (elsewhere / "turbo-memory-mcp").write_text("other one", encoding="utf-8")
+    assert not command._leads_here(elsewhere / "turbo-memory-mcp")

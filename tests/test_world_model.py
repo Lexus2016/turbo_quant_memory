@@ -197,13 +197,71 @@ def test_correcting_a_date_leaves_no_gap_and_no_overlap(world: World, date: str,
     assert after == {"from": date, "then": "C", "earlier": earlier}
 
 
-def test_a_dated_change_of_any_part_keeps_the_old_part(world: World) -> None:
-    revise = _dated(world)
-    after = revise(exceptions=["small invoices"], effective_from="2026-11-01")
-    assert after["then"] == "C" and after["earlier"][0] == ("2026-11-01", "C (without exceptions)")
-    after = revise(exceptions=[], acceptance="looks right", effective_from="2026-12-01")
-    assert after["earlier"][0] == ("2026-12-01", "C (except small invoices) (check: the slot is 18:00)")
-    assert revise(earlier=[{"until": "2026-12-01", "then": "D"}])["earlier"] == [("2026-12-01", "D")]
+def test_every_earlier_period_keeps_its_own_condition_and_exceptions(world: World) -> None:
+    world.rule("tax", when="taxing retail clients", then="charge 9.5", exceptions=["contract K7"], acceptance="on the invoice")
+    changes = [
+        {"then": "charge 8.5", "effective_from": "2026-08-01"},
+        {"when": "taxing all clients", "exceptions": [], "effective_from": "2026-10-01"},
+    ]
+    for version, content in enumerate(changes, 1):
+        world("update_world_model", episode_ids=[world.reviewed("notice")],
+              ops=[{"op": "revise", "key": "tax", "expected_version": version, "content": content}])
+    brief = world.session("s2")("start_task", goal="taxing clients")["brief"]
+    assert ("WHEN taxing all clients THEN charge 8.5 [for work dated from 2026-10-01"
+            "; dated before 2026-10-01: when taxing retail clients: charge 8.5 (except contract K7)"
+            "; dated before 2026-08-01: when taxing retail clients: charge 9.5 (except contract K7)]") in brief
+
+
+def _rule_on(content: dict[str, Any], day: str) -> dict[str, Any] | None:
+    """What a reader of the stored rule would apply to work of one day."""
+    parts = ("when", "then", "exceptions", "acceptance")
+    now = {name: content[name] for name in parts}
+    if day >= content["effective_from"]:
+        return now
+    period = min((item for item in content["earlier"] if day < item["until"]), key=lambda item: item["until"], default=None)
+    return None if period is None or day < period.get("since", "") else {name: period.get(name, now[name]) for name in parts}
+
+
+@pytest.mark.parametrize("seed", range(150))
+def test_random_histories_give_every_day_the_text_that_held_then(seed: int) -> None:
+    """Checked against a plain list of (first day, whole text)."""
+    import random
+
+    from turbo_memory_mcp.world.ops import _earlier_after
+
+    rng = random.Random(seed)
+    days = [f"2026-{month:02}-01" for month in range(1, 13)]
+    text = {"when": "w0", "then": "t0", "exceptions": [], "acceptance": "a0"}
+    history: list[tuple[str, dict[str, Any]]] = [("", dict(text))]
+    content = schema.validate_content("rule", {**RULE, **text})
+    for step in range(1, 9):
+        change: dict[str, Any] = {name: f"{name}{step}" for name in ("when", "then", "acceptance") if rng.random() < 0.4}
+        if rng.random() < 0.3:
+            change["exceptions"] = rng.choice([[], [f"e{step}"]])
+        start = rng.choice(["", *days]) if rng.random() < 0.6 else history[-1][0]
+        old_start, old = history[-1]
+        new = {**old, **change}
+        if start > old_start and new != old:
+            history.append((start, new))
+        else:  # a correction of the current text, perhaps with another first day
+            history = [item for item in history[:-1] if start and item[0] < start] + [(start, new)]
+        checked = schema.validate_content("rule", {**content, **change, "effective_from": start, "earlier": []})
+        content = {**checked, "earlier": _earlier_after(content, checked)}
+        assert schema.validate_content("rule", content) == content
+        for day in ("2025-06-15", *(f"{item[:8]}15" for item in days)):
+            assert _rule_on(content, day) == next((item for first, item in reversed(history) if first <= day), None), (step, day)
+
+
+@pytest.mark.parametrize("dates", [
+    {"earlier": [{"until": "2026-09-01", "then": "A"}]},
+    {"effective_from": "2026-10-01", "earlier": [{"until": "2026-11-01", "then": "A"}]},
+    {"effective_from": "2026-10-01", "earlier": [{"until": "2026-09-01", "then": "A"}]},
+    {"effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "A"}, {"until": "2026-10-01", "then": "B"}]},
+    {"effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "since": "2026-10-01", "then": "A"}]},
+])
+def test_periods_with_a_hole_or_an_overlap_are_refused(world: World, dates: dict[str, Any]) -> None:
+    answer = world("update_world_model", ops=[_create(**dates)], episode_ids=[world.reviewed("x")])
+    assert answer["code"] == "invalid_schema"
 
 
 def test_a_merge_does_not_drop_dates_in_silence(world: World) -> None:
@@ -212,6 +270,9 @@ def test_a_merge_does_not_drop_dates_in_silence(world: World) -> None:
     op = {"op": "merge", "kind": "rule", "key": "all", "sources": ["tax", "other"], "content": RULE}
     episode = world.reviewed("one table")
     assert world("update_world_model", ops=[op], episode_ids=[episode])["code"] == "invalid_schema"
+    for silent in ({"effective_from": None}, {"effective_from": "2026-05-01"}):
+        answer = world("update_world_model", ops=[{**op, "content": {**RULE, **silent}}], episode_ids=[episode])
+        assert answer["code"] == "invalid_schema"
     content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "B"}]}
     assert world("update_world_model", ops=[{**op, "content": content}], episode_ids=[episode])["status"] == "ok"
 

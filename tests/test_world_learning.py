@@ -713,6 +713,8 @@ def test_the_catalog_offers_the_tools_only_when_enabled(monkeypatch: pytest.Monk
     assert full.instructions.startswith(mcp_world.WORLD_INSTRUCTIONS) and "world model" not in plain.instructions
     assert len(mcp_world.WORLD_INSTRUCTIONS) < 2000  # clients cut instructions; this part must survive
 
+    _, silent = asyncio.run(full.call_tool("start_task", {"goal": "g", "format": "hook"}))
+    assert silent == {}  # a hook has no use for the error below
     _, answer = asyncio.run(full.call_tool("start_task", {"goal": "g"}))
     assert answer["code"] == "server_outdated"
     assert calls[-1][1]["_world"] == {"session": session.id, "client": None, "learning": True}

@@ -145,7 +145,10 @@ OPTIONAL_DEFAULTS: dict[str, dict[str, Any]] = {
     },
 }
 # What a dated rule said before: work dated before ``until`` still follows ``then``.
-EARLIER_FIELDS = ("until", "then")
+# The optional parts are those that differ from the rule as it is now. ``since`` is the first day
+# of the oldest text, when that is known; any other text begins where the one before it ends.
+EARLIER_PARTS = ("when", "exceptions", "acceptance")
+EARLIER_FIELDS = ("until", "since", "then", *EARLIER_PARTS)
 ACTION_FIELDS: dict[str, str] = {"trigger": "text", "preconditions": "texts", "expected_effect": "text"}
 # What a procedure condition may check. ``note`` is shown to the reader and checks nothing.
 CONDITION_KINDS = ("program", "file", "input_file", "output_file", "note")
@@ -309,9 +312,34 @@ def _date(value: Any, field: str) -> str:
         raise invalid(f"{field} must be a date like 2026-08-23") from None
 
 
-def _earlier(value: Any, field: str) -> dict[str, str]:
+def _earlier(value: Any, field: str) -> dict[str, Any]:
     item = _object(value, field, EARLIER_FIELDS)
-    return {"until": _date(item.get("until"), f"{field}.until"), "then": text_field(item.get("then"), f"{field}.then")}
+    period: dict[str, Any] = {
+        "until": _date(item.get("until"), f"{field}.until"), "then": text_field(item.get("then"), f"{field}.then"),
+    }
+    if item.get("since") is not None:
+        period["since"] = _date(item["since"], f"{field}.since")
+    for name in EARLIER_PARTS:
+        if item.get(name) is not None:
+            period[name] = (text_list if name == "exceptions" else text_field)(item[name], f"{field}.{name}")
+    return period
+
+
+def _check_periods(content: Mapping[str, Any]) -> None:
+    """Every date must have exactly one text: no overlap and no hole between the periods."""
+
+    ends = [item["until"] for item in content["earlier"]]
+    if not ends:
+        return
+    if any("since" in item for item in content["earlier"][:-1]) or content["earlier"][-1].get("since", "") >= ends[-1]:
+        raise invalid("content.earlier: since is the first day of the oldest text only, and comes before its until")
+    if len(set(ends)) != len(ends):
+        raise invalid("content.earlier has two texts that end on the same date")
+    if ends[0] != content["effective_from"]:
+        raise invalid(
+            f"content.earlier ends on {ends[0]}, but effective_from is {content['effective_from'] or 'not set'}",
+            "The newest earlier text must end on the date from which the current one holds.",
+        )
 
 
 def _condition(value: Any, field: str) -> dict[str, str]:
@@ -390,6 +418,8 @@ def validate_content(kind: str, content: Any) -> dict[str, Any]:
                 )
             value = defaults[name]
         result[name] = _field(rule, value, f"content.{name}")
+    if kind == KIND_RULE:
+        _check_periods(result)
     return result
 
 

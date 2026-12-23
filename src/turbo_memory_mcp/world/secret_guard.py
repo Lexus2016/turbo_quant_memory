@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
 
-from .schema import ERR_SECRET_IN_PAYLOAD, WorldError
+from .schema import ERR_SECRET_IN_PAYLOAD, WorldError, one_line
 
 if TYPE_CHECKING:
     from .store import WorldStore
@@ -22,6 +22,7 @@ _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 # holds it would stop learning, so only values that cannot be a word are looked for.
 _MIN_VAULT_CHARS = 6
 _WORD_CHARS = 16
+_WORDS_RE = re.compile(r"[^\W\d_]+(?:[-_. ][^\W\d_]+)*(?:[-_.]\d{1,2})?")  # postgres, us-east-1
 _CREDENTIAL_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|\b(?:sk|rk|pk)[-_](?:live|test|ant|proj)[-_][A-Za-z0-9_-]{16,}"
@@ -37,6 +38,9 @@ def _escaped(text: str) -> set[str]:
     layer = {
         json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], text.replace("/", "\\/"), repr(text)[1:-1],
         repr(text.encode("utf-8"))[2:-1], html.escape(text), html.escape(text, quote=False),
+        html.escape(text).replace("&#x27;", "&#39;"), html.escape(text).replace("&#x27;", "&apos;"),
+        text.replace("'", "'\"'\"'"), text.replace("'", "'\\''"),
+        json.dumps(text)[1:-1].replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"),
     }
     kept = ("", "/", "+=", "+=/")
     for encoded in (*(quote(text, safe=safe) for safe in kept), *(quote_plus(text, safe=safe) for safe in kept)):
@@ -53,7 +57,7 @@ def secret_forms(value: str) -> set[str]:
     forms = {raw.hex(), raw.hex().upper()}
     for encode in (base64.b64encode, base64.urlsafe_b64encode):
         text = encode(raw).decode("ascii")
-        forms.update({text, text.rstrip("="), quote(text, safe=""), quote(text)})
+        forms.update({text, text.rstrip("="), quote(text, safe=""), quote(text), text.replace("/", "\\/")})
         # Inside a longer text, such as "user:password", the same bytes encode differently at each of
         # three offsets. These are the characters that depend on nothing but the secret.
         for offset in range(3):
@@ -85,16 +89,20 @@ def _strings(value: Any) -> Iterator[str]:
     elif isinstance(value, Sequence) and not isinstance(value, bytes):
         for item in value:
             yield from _strings(item)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield str(value)
 
 
 def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
     """Raise ``secret_in_payload`` when a string holds a well-known credential or a value from the project's vault."""
 
     texts = list(_strings(payload))
-    if any(_CREDENTIAL_RE.search(text) for text in texts):
+    # Line breaks become spaces before a text is stored, which can put a broken secret together again.
+    whole = "\0".join([*texts, *(one_line(text) for text in texts)])
+    if _CREDENTIAL_RE.search(whole):
         raise _refusal("a credential")
-    for name, value in _vault_values(world).items():
-        if any(mask(text, [value]) != text for text in texts):
+    for name, value in vault_values(world).items():
+        if any(form in whole for form in secret_forms(value)):
             raise _refusal(f"the value of the secret {name!r}")
 
 
@@ -105,8 +113,8 @@ def _refusal(what: str) -> WorldError:
     )
 
 
-def _vault_values(world: WorldStore) -> dict[str, str]:
-    """Distinctive vault values, read for one comparison and not kept."""
+def vault_values(world: WorldStore) -> dict[str, str]:
+    """The vault values that cannot be mistaken for ordinary words. Read for one use and not kept."""
 
     from ..secrets import SecretsStore
 
@@ -119,8 +127,8 @@ def _vault_values(world: WorldStore) -> dict[str, str]:
         return {}
     return {
         name: value for name, value in values.items()
-        if len(value) >= (_WORD_CHARS if value.isalpha() else _MIN_VAULT_CHARS)
+        if len(value) >= (_WORD_CHARS if _WORDS_RE.fullmatch(value) else _MIN_VAULT_CHARS)
     }
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "secret_forms"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "secret_forms", "vault_values"]

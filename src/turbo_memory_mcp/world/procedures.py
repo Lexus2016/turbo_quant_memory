@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -121,7 +122,7 @@ def save(
     expected = manifest.get("expected_version")
     if expected is None:
         ensure_key_is_free(batch, KIND_PROCEDURE, key)
-        if edits is not None or add_tests is not None:
+        if edits or add_tests:
             raise invalid("edits and add_tests change a saved procedure", "Pass expected_version, or code and tests.")
     elif entry is None or entry["status"] == RETIRED:
         raise WorldError(ERR_NOT_FOUND, f"no active procedure {key!r} to update", "Leave expected_version out.")
@@ -131,12 +132,16 @@ def save(
         given = {**batch.content_of(element_id), **given}
         if code is None:
             code = _edited(world.read_code(element_id, expected).decode("utf-8", errors="replace"), edits)
-        elif edits is not None:
+        elif edits:
             raise invalid("pass either code or edits, not both")
         if tests is None:
-            tests = json.loads(world.read_tests(element_id, expected))
-        if add_tests is not None:
-            tests = [*check_tests(tests), *check_tests(add_tests)]
+            try:
+                tests = json.loads(world.read_tests(element_id, expected))
+            except ValueError:
+                raise invalid("the stored tests cannot be read", "Pass the whole list in tests.") from None
+        if add_tests:
+            check_tests(add_tests)
+            tests = [*check_tests(tests), *add_tests]  # numbered together, so that no two get the same name
     source, cases = check_code(code), check_tests(tests)
     ensure_no_secrets(world, [source, cases])  # an edit can complete a secret that its parts did not show
     content = validate_content(
@@ -161,7 +166,7 @@ def _edited(source: str, edits: Any) -> str:
             isinstance(part, str) for part in edit.values()
         ):
             raise invalid(f"edits[{position}] must have old and new, both strings")
-        found = source.count(edit["old"]) if edit["old"] else 0
+        found = len(re.findall(f"(?={re.escape(edit['old'])})", source)) if edit["old"] else 0
         if found != 1:
             raise invalid(
                 f"edits[{position}].old occurs {found} times in the code, not once",
@@ -278,9 +283,13 @@ def rules_left_out(elements: Mapping[str, Mapping[str, Any]], element_id: str, c
 
 
 def is_untested(entry: Mapping[str, Any]) -> bool:
-    """A draft whose current version nobody has tried. A rule changed since then needs a new version, not a new try."""
+    """A draft whose current version has no verdict yet. A rule changed since then needs a new version, not a new try.
 
-    return entry["status"] == DRAFT and not entry.get("outdated_by") and not any(entry["runs"].values())
+    A run that found an outside service unavailable is no verdict.
+    """
+
+    judged = entry["runs"][RUN_OK] or entry["runs"][RUN_FAILED]
+    return entry["status"] == DRAFT and not entry.get("outdated_by") and not judged
 
 
 def load(world: WorldStore, ref: str) -> dict[str, Any]:
@@ -338,6 +347,8 @@ def record(
     if result == RUN_OK:
         entry["consecutive_failures"] = 0
         entry["last_confirmed_at"] = stamp()
+        if is_test:
+            entry.pop("outdated_by", None)  # tested with the rules as they are, so their next change counts again
         if is_test and entry["status"] != VERIFIED:
             set_status(entry, VERIFIED, reason="tests passed")
     elif result == RUN_FAILED:

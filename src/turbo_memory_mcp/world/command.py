@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import shlex
 import shutil
 import subprocess
@@ -21,10 +22,24 @@ def cli_command() -> str:
     """
 
     found = shutil.which(_NAME)
-    if found and Path(sys.executable).parent in {Path(found).parent, Path(found).resolve().parent}:
+    if found and _leads_here(Path(found)):
         return _NAME
-    direct = [sys.executable, "-m", "turbo_memory_mcp"]
+    # Agents on Windows mostly use Git Bash, where an unquoted backslash disappears; every shell takes the slash.
+    direct = [Path(sys.executable).as_posix(), "-m", "turbo_memory_mcp"]
     return subprocess.list2cmdline(direct) if sys.platform == "win32" else shlex.join(direct)
+
+
+def _leads_here(found: Path) -> bool:
+    """Whether a launcher belongs to this installation: it lies in it, links into it or is a copy of its own one."""
+
+    home = Path(sys.executable).parent
+    if home in {found.parent, found.resolve().parent}:
+        return True
+    try:
+        # uv copies launchers on Windows; each names its interpreter, so equal bytes mean the same one.
+        return filecmp.cmp(found, home / found.name, shallow=False)
+    except OSError:
+        return False
 
 
 __all__ = ["cli_command"]

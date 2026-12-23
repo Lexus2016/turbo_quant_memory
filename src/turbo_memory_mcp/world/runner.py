@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -82,7 +82,6 @@ def _stream_text(capture: _Capture, secrets: Sequence[str], *, killed: bool) -> 
     """Masked text of at most MAX_STREAM_BYTES. Masking comes first: a cut must not split a secret."""
 
     cut = capture.truncated or killed  # a process stopped in the middle of a write leaves half a secret
-
     text = mask(bytes(capture.kept).decode("utf-8", errors="replace"), secrets)
     if cut:
         text = _without_partial_secret(text.rstrip("\ufffd"), secrets)
@@ -103,13 +102,17 @@ def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
 
 def execute(
     code: bytes, code_sha256: str, payload: Any, *, timeout_s: float, secrets: Mapping[str, str],
+    also_masked: Iterable[str] = (),
     cwd: Path | None = None, environ: Mapping[str, str] | None = None,
 ) -> Outcome:
-    """Run ``code`` with ``payload`` on stdin and wait for it and everything it started to be gone."""
+    """Run ``code`` with ``payload`` on stdin and wait for it and everything it started to be gone.
+
+    ``also_masked`` are values the program was not given but may know from elsewhere, such as a ``.env`` file.
+    """
 
     if sha256_hex(code) != code_sha256:
         raise ValueError("the code does not match its recorded hash")
-    values = list(secrets.values())
+    values = [*secrets.values(), *also_masked]
     folder = Path(tempfile.mkdtemp(prefix="tqm-procedure-"))
     try:
         # Run a private copy of the bytes just checked: the stored file could change after the check.
@@ -131,7 +134,8 @@ def execute(
             for thread in (stdout, stderr, feeder):
                 thread.join(_KILL_GRACE_SECONDS)
             duration_ms = int((time.monotonic() - started) * 1000)
-            errors = _stream_text(stderr, values, killed=exit_code is None or exit_code < 0)
+            killed = exit_code is None or exit_code < 0
+            errors = _stream_text(stderr, values, killed=killed)
             failure = None
             if exit_code is None:
                 failure = f"timed out after {timeout_s:g} s"
@@ -139,7 +143,7 @@ def execute(
                 last = errors.strip().splitlines()[-1:] or [""]
                 failure = f"exit code {exit_code}: {last[0][:300]}"
             return Outcome(
-                exit_code=exit_code, stdout=_stream_text(stdout, values, killed=exit_code is None or exit_code < 0), stderr=errors,
+                exit_code=exit_code, stdout=_stream_text(stdout, values, killed=killed), stderr=errors,
                 stdout_truncated=stdout.truncated, failure=failure,
                 unavailable=exit_code == EXIT_SERVICE_UNAVAILABLE, duration_ms=duration_ms,
             )
@@ -163,7 +167,8 @@ class _ProcessTree:
     On Windows a job object holds them all. On POSIX the process group holds
     most, and ``_Lineage`` finds those that left it. What can still escape is a
     process on macOS that detaches itself twice within a fraction of a second
-    and also replaces its environment.
+    and either replaces its environment or is a program of the system itself
+    (``/bin/sleep``), whose environment macOS does not show.
     """
 
     def __init__(self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path | None, marker: str) -> None:
@@ -360,6 +365,7 @@ class _Lineage:
         self._ids: set[int] = set()
         self._strangers: set[int] = set()
         self._own: set[int] = set()
+        self._lock = threading.Lock()  # the watcher and kill() both look for members
         if sys.platform == "linux":
             import ctypes
 
@@ -374,7 +380,8 @@ class _Lineage:
     def members(self, *, quick: bool = False) -> set[int]:
         """Living descendants. ``quick`` skips processes already known to be strangers."""
 
-        family = self._darwin_family(quick) if sys.platform == "darwin" else self._table_family()
+        with self._lock:
+            family = self._darwin_family(quick) if sys.platform == "darwin" else self._table_family()
         return family - {self._root}
 
     def _darwin_family(self, quick: bool) -> set[int]:
@@ -411,7 +418,9 @@ class _Lineage:
 
         if sys.platform != "linux":
             return
-        for pid in self._seen:
+        with self._lock:
+            seen = list(self._seen)
+        for pid in seen:
             try:
                 os.waitpid(pid, os.WNOHANG)
             except (ChildProcessError, PermissionError):

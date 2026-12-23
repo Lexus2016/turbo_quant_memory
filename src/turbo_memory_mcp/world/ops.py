@@ -11,6 +11,7 @@ from .episodes import draft_dependents, is_trusted, set_status
 from .schema import (
     CONFIRMED,
     CONTRADICTED,
+    EARLIER_PARTS,
     ERR_DUPLICATE_KEY,
     ERR_MISSING_EVIDENCE,
     ERR_NOT_FOUND,
@@ -19,7 +20,6 @@ from .schema import (
     KIND_PROCEDURE,
     KIND_RULE,
     MAX_LIST_ITEMS,
-    MAX_TEXT_CHARS,
     OPS,
     RETIRED,
     RUN_RESULTS,
@@ -29,7 +29,6 @@ from .schema import (
     invalid,
     normalize_key,
     normalize_kind,
-    one_line,
     parse_evidence,
     text_field,
     title_of,
@@ -142,7 +141,7 @@ class Batch:
         if kind == KIND_PROCEDURE:
             # The record of the previous code says nothing about this one.
             entry.update(
-                approval=None, consecutive_failures=0, confirmations=0, contradictions=0,
+                last_run=None, last_confirmed_at=None, approval=None, consecutive_failures=0, confirmations=0, contradictions=0,
                 runs=dict.fromkeys(RUN_RESULTS, 0),
             )
         entry["history"] = [
@@ -261,11 +260,14 @@ class Batch:
             changes = op.get("content")
             if not isinstance(changes, Mapping):
                 raise invalid("content must be an object")
+            changes = {name: value for name, value in changes.items() if value is not None}
         # A revision names only what changes; the other fields keep their value.
         current = self.content_of(element_id)
-        content = validate_content(kind, {**current, **changes})
-        if kind == KIND_RULE and restore is None and "earlier" not in changes:
+        if kind == KIND_RULE and "earlier" not in changes:
+            content = validate_content(kind, {**current, **changes, "earlier": []})
             content["earlier"] = _earlier_after(current, content)
+        else:
+            content = validate_content(kind, {**current, **changes})
         self.put_version(
             kind, key, content, evidence, op="revise", status=self._knowledge_status(trusted),
             reason=reason or (f"restored version {restore}" if restore is not None else ""),
@@ -295,7 +297,8 @@ class Batch:
         if target is not None and target["status"] != RETIRED:
             self._check_version(op, target_id, target, "merge")
         content = validate_content(kind, op.get("content"))
-        self._keep_dates(op["content"], [*sources, *([target_id] if target is not None else [])])
+        active = target is not None and target["status"] != RETIRED
+        self._keep_dates(op["content"], [*sources, *([target_id] if active else [])])
         inherited = [ref for source_id in sources for ref in self.elements[source_id]["evidence"]]
         # The merged text is new, so only this operation's own evidence can confirm it.
         entry = self.put_version(
@@ -317,13 +320,14 @@ class Batch:
     def _keep_dates(self, given: Mapping[str, Any], element_ids: Sequence[str]) -> None:
         """A merge writes new text, so dates of the merged rules must be carried over or dropped on purpose."""
 
-        if "effective_from" in given:
+        start = given.get("effective_from")
+        if start == "" or (start is not None and given.get("earlier") is not None):
             return
         for element_id in element_ids:
-            start = self.content_of(element_id).get("effective_from")
-            if start:
+            held_from = self.content_of(element_id).get("effective_from")
+            if held_from:
                 raise invalid(
-                    f"{self.elements[element_id]['key']} holds from {start}",
+                    f"{self.elements[element_id]['key']} holds from {held_from}, and another text holds before",
                     "Put effective_from and earlier=[{until, then}] into content, or effective_from='' to drop the dates.",
                 )
 
@@ -384,11 +388,8 @@ class Batch:
                 continue
 
 
-_TIMED_FIELDS = ("when", "then", "exceptions", "acceptance")
-
-
-def _earlier_after(current: Mapping[str, Any], content: Mapping[str, Any]) -> list[dict[str, str]]:
-    """``earlier`` of a revised rule, so that every date has exactly one text.
+def _earlier_after(current: Mapping[str, Any], content: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """``earlier`` of a revised rule, so that every date keeps the text that held then.
 
     New text from a later date ends the period of the old text there. Anything
     else is a correction: the old text was wrong and is not kept, and a moved
@@ -398,26 +399,21 @@ def _earlier_after(current: Mapping[str, Any], content: Mapping[str, Any]) -> li
     start, old_start = content["effective_from"], current["effective_from"]
     if not start:
         return []
-    earlier = [dict(item) for item in content["earlier"]]
-    if start > old_start and any(content[name] != current[name] for name in _TIMED_FIELDS):
-        return [{"until": start, "then": _replaced_text(current, content)}, *earlier][:MAX_LIST_ITEMS]
-    ends: dict[str, str] = {}
-    for item in earlier:  # newest first; of two periods that now end together the older one is what is left
-        ends[start if item["until"] == old_start else min(item["until"], start)] = item["then"]
-    return [{"until": until, "then": ends[until]} for until in sorted(ends, reverse=True)]
-
-
-def _replaced_text(old: Mapping[str, Any], new: Mapping[str, Any]) -> str:
-    """The old rule in one sentence, with those of its parts that the new one changed."""
-
-    text = str(old["then"])
-    if old["when"] != new["when"]:
-        text = f"when {old['when']}: {text}"
-    if old["exceptions"] != new["exceptions"]:
-        text += f" (except {'; '.join(old['exceptions'])})" if old["exceptions"] else " (without exceptions)"
-    if old["acceptance"] != new["acceptance"]:
-        text += f" (check: {old['acceptance']})"
-    return one_line(text, MAX_TEXT_CHARS)
+    # An earlier period takes over whatever it does not say itself; what changes now must stay as it was there.
+    changed = {name: current[name] for name in EARLIER_PARTS if content[name] != current[name]}
+    earlier = [{**changed, **item} for item in current["earlier"]]
+    if start > old_start and (changed or content["then"] != current["then"]):
+        ended = {**changed, "until": start, "then": current["then"]}
+        if old_start and not earlier:
+            ended["since"] = old_start
+        return [ended, *earlier][:MAX_LIST_ITEMS]
+    kept = []
+    for item, older in zip(earlier, [*earlier, None][1:], strict=True):
+        first_day = item.get("since", "") if older is None else older["until"]
+        until = start if item["until"] == old_start else min(item["until"], start)
+        if first_day < until:  # otherwise the moved date leaves no day of this period
+            kept.append({**item, "until": until})
+    return kept
 
 
 def ensure_key_is_free(batch: Batch, kind: str, key: str) -> None:
