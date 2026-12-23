@@ -178,8 +178,9 @@ def register_world_tools(mcp: MCPServer, call: ToolCall) -> None:
         rule_keys?: [rules it carries out], preconditions?: [{"program": "ffmpeg"} | {"file": path} | {"input_file": field}],
         postconditions?: [{"file": path} | {"output_file": field}], secrets?: [vault names, given as environment
         variables], timeout_s? (60, at most 600), expected_version? (to replace a version)}.
-        code: Python, standard library only. Reads one JSON value from stdin, prints one JSON value to stdout, exits 0;
-        exit 75 means an outside service is unavailable. It gets only PATH, HOME, the locale and its secrets.
+        code: Python, standard library only; it may run the project's own commands through subprocess (cwd: where the
+        command was started). Reads one JSON value from stdin, prints one JSON value to stdout, exits 0; exit 75 means an
+        outside service is unavailable. It gets only PATH, HOME, the locale and its secrets.
         tests: [{input, expected_output}]; take real cases that a person or a check accepted.
         """
         return call("save_procedure", {"manifest": manifest, "code": code, "tests": tests})

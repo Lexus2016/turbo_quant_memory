@@ -19,8 +19,10 @@ from .schema import (
     LEARN_URGENT,
     OUTCOME_FAILURE,
     OUTCOME_SOURCES,
+    OUTCOME_SUCCESS,
     OUTCOME_UNKNOWN,
     OUTCOMES,
+    RETIRED,
     TRUSTED_SOURCES,
     WorldError,
     check_transition,
@@ -33,12 +35,20 @@ from .store import HISTORY_LIMIT, WorldStore, enqueue, new_episode_id, now, pars
 GOAL_FROM_CALL = "call"
 GOAL_FROM_PROMPT = "prompt"
 GOAL_EXPLICIT = "task"
+_MAX_USAGE = 10**12
 
 
 def is_trusted(episode: Mapping[str, Any]) -> bool:
-    """Whether a person or an automatic check judged this task. The agent's own verdict never counts."""
+    """Whether a person or an automatic check judged this task. The agent's own verdict never counts,
 
-    return episode["status"] == "closed" and episode["outcome_source"] in TRUSTED_SOURCES
+    and neither does "unknown": a person who has not looked yet has confirmed nothing.
+    """
+
+    return (
+        episode["status"] == "closed"
+        and episode["outcome_source"] in TRUSTED_SOURCES
+        and episode["outcome"] != OUTCOME_UNKNOWN
+    )
 
 
 def has_mismatch(episode: Mapping[str, Any]) -> bool:
@@ -133,12 +143,14 @@ def observe(
         raise WorldError(
             ERR_EPISODE_CLOSED, f"episode {episode_id} is closed", "Call start_task for the new task."
         )
+    version = None
     if element_id is not None:
         elements = world.read_index()
         element_id = world.resolve(elements, element_id)
+        version = elements[element_id]["version"]
     expected, actual = text_field(expected, "expected"), text_field(actual, "actual")
     observation = {
-        "element_id": element_id, "expected": expected, "actual": actual,
+        "element_id": element_id, "version": version, "expected": expected, "actual": actual,
         "match": same_result(expected, actual), "at": stamp(),
     }
     episode["observations"].append(observation)
@@ -161,8 +173,8 @@ def _usage(value: Any) -> dict[str, int]:
         raise invalid("usage must be an object of whole numbers, e.g. {'task_tokens': 5200, 'learning_tokens': 900}")
     usage = {}
     for name, amount in value.items():
-        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
-            raise invalid(f"usage.{name} must be a non-negative whole number")
+        if isinstance(amount, bool) or not isinstance(amount, int) or not 0 <= amount <= _MAX_USAGE:
+            raise invalid(f"usage.{name} must be a whole number from 0 to {_MAX_USAGE}")
         usage[str(name)[:40]] = amount
     return usage
 
@@ -170,8 +182,11 @@ def _usage(value: Any) -> dict[str, int]:
 def finish(
     world: WorldStore, queue: dict[str, dict[str, Any]], episode_id: str, *,
     outcome: Any, outcome_source: Any, feedback: Any, usage: Any, steps: Any,
-) -> dict[str, Any]:
-    """Record the verdict on a task.
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Record the verdict on a task and what it says about the elements; returns the episode and status changes.
+
+    Everything is worked out before the first write, so a refusal leaves the
+    episode open and the reviewer's words are never lost.
 
     An episode judged by a person or a check is final. One the agent judged, or
     one that closed by itself, still accepts a later human or check verdict:
@@ -205,54 +220,62 @@ def finish(
         episode["steps"] = text_list(steps, "steps")
     if verdict == OUTCOME_FAILURE or has_mismatch(episode):
         episode["learning"] = LEARN_URGENT
-    elif verdict == OUTCOME_UNKNOWN:
+    elif verdict == OUTCOME_UNKNOWN and not text:
         episode["learning"] = LEARN_NONE
     else:
         episode["learning"] = LEARN_ROUTINE
+    touched = False
+    changes: list[dict[str, Any]] = []
+    if any(observation["element_id"] for observation in episode["observations"]):
+        elements = world.read_index()
+        touched, changes = judge_observations(elements, episode)
     world.write_episode(episode)
     enqueue(queue, episode)
-    return episode
+    if touched:
+        world.commit_index(elements)
+    return episode, changes
 
 
-def apply_observations(world: WorldStore, episode: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Count a closed episode's observations on the elements they name; returns the status changes.
+def judge_observations(
+    elements: dict[str, dict[str, Any]], episode: dict[str, Any]
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Count a closed episode's observations on the elements they name, in memory only.
 
-    A verdict from a person or a check moves the status too. Without one the
-    observation is only counted: the agent's own word confirms nothing.
+    Returns whether anything changed and the status changes. An observation
+    speaks for the version it was made on: once the text changed, it neither
+    confirms nor contradicts the new one. A verdict from a person or a check
+    moves the status; without one a mismatch is only counted, and the agent's
+    own word confirms nothing.
     """
 
-    named = [observation for observation in episode["observations"] if observation["element_id"]]
-    if not named:
-        return []
-    elements = world.read_index()
     trusted = is_trusted(episode)
     changes: list[dict[str, Any]] = []
     touched = False
-    for observation in named:
-        element_id = observation["element_id"]
-        entry = elements.get(element_id)
-        if entry is None:
+    for observation in episode["observations"]:
+        entry = elements.get(observation["element_id"] or "")
+        if entry is None or entry["status"] == RETIRED or entry["version"] != observation["version"]:
             continue
-        if observation["match"] and not trusted:
-            continue
-        counter = "confirmations" if observation["match"] else "contradictions"
-        entry[counter] = int(entry[counter]) + 1
-        entry["updated_at"] = stamp()
-        touched = True
+        matched = observation["match"]
+        if matched and not (trusted and episode["outcome"] == OUTCOME_SUCCESS):
+            continue  # the rule was followed, but nobody found the result right
+        if not observation.get("counted"):
+            counter = "confirmations" if matched else "contradictions"
+            entry[counter] = int(entry[counter]) + 1
+            observation["counted"] = touched = True
         if not trusted:
             continue
-        if observation["match"]:
-            entry["last_confirmed_at"] = entry["updated_at"]
+        if matched:
+            entry["last_confirmed_at"] = stamp()
+            touched = True
         if entry["kind"] == KIND_PROCEDURE:
             continue  # only tests and runs move a procedure
-        target = CONFIRMED if observation["match"] else CONTRADICTED
-        if entry["status"] == target or (observation["match"] and entry["status"] != HYPOTHESIS):
+        target = CONFIRMED if matched else CONTRADICTED
+        if entry["status"] == target or (matched and entry["status"] != HYPOTHESIS):
             continue
         set_status(entry, target, reason=f"observation in episode {episode['id']}")
-        changes.append({"id": element_id, "key": entry["key"], "status": target})
-    if touched:
-        world.commit_index(elements)
-    return changes
+        touched = True
+        changes.append({"id": observation["element_id"], "key": entry["key"], "status": target})
+    return touched, changes
 
 
 def set_status(entry: dict[str, Any], target: str, *, reason: str) -> None:
@@ -271,12 +294,12 @@ __all__ = [
     "GOAL_EXPLICIT",
     "GOAL_FROM_CALL",
     "GOAL_FROM_PROMPT",
-    "apply_observations",
     "close_as_unknown",
     "close_session_episodes",
     "finish",
     "has_mismatch",
     "is_trusted",
+    "judge_observations",
     "mark_used",
     "observe",
     "open_episode",

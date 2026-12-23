@@ -38,6 +38,7 @@ def _tool_semantic_search(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) 
         limit=int(kwargs.get("limit", 5)),
         tier_filter=kwargs.get("tier_filter"),
         source_filter=None if source_filter is None else str(source_filter),
+        include_world=bool(kwargs.get("_world")),
         cwd=cwd,
         environ=environ,
     )
@@ -50,6 +51,7 @@ def semantic_search_impl(
     limit: int = 5,
     tier_filter: Sequence[str] | None = None,
     source_filter: str | None = None,
+    include_world: bool = False,
     cwd: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -68,7 +70,7 @@ def semantic_search_impl(
             RetrievalIndex(store).heal_null_list_columns(GLOBAL_SCOPE)
     payload = semantic_search(
         store, query, scope=scope, limit=limit, tier_filter=tier_filter,
-        source_filter=source_filter, sync_empty_project=False,
+        source_filter=source_filter, include_world=include_world, sync_empty_project=False,
     )
     if index_refresh is not None:
         payload["index_refresh"] = index_refresh

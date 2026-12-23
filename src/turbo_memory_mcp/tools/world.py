@@ -19,7 +19,6 @@ from ..world.brief import RUN_COMMAND
 from ..world.episodes import (
     GOAL_EXPLICIT,
     GOAL_FROM_PROMPT,
-    apply_observations,
     close_session_episodes,
     finish,
     has_mismatch,
@@ -133,6 +132,9 @@ def start_task_impl(
             sweep_idle(world, queue)
             current = session["open_episode"]
             episode = world.read_episode(current) if current in queue["open"] else None
+            if episode is not None and episode["status"] != "open":
+                enqueue(queue, episode)  # a crash can leave a closed task listed as open
+                episode = None
             if hook and episode is not None:
                 # A follow-up prompt continues the task; it does not start another one.
                 queue["open"][episode["id"]] = stamp()
@@ -208,11 +210,10 @@ def finish_task_impl(
         with world.lock():
             session = world.read_session(str(context["session"]))
             queue = world.read_queue()
-            episode = finish(
+            episode, changes = finish(
                 world, queue, _current_episode(world, queue, session, episode_id), outcome=outcome,
                 outcome_source=outcome_source, feedback=feedback, usage=usage, steps=steps,
             )
-            changes = apply_observations(world, episode)
             world.write_queue(queue)
         if changes:
             _sync_with_warning(lambda: _sync_world_change(world.memory, [change["id"] for change in changes]))
@@ -596,8 +597,6 @@ def attach_learning(
 ) -> Any:
     """The dispatcher's hook: put the ``learning`` block on a memory result of a client with the world model."""
 
-    if not context.get("learning", True):
-        return result
     return attach(_world(cwd, environ), tool, kwargs, result, context)
 
 

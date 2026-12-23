@@ -25,6 +25,7 @@ def _tool_lint_knowledge_base(kwargs: Mapping[str, Any], *, cwd: Any, environ: A
     return lint_knowledge_base_impl(
         paths=kwargs.get("paths"),
         max_issues=int(kwargs.get("max_issues", 200)),
+        include_world=bool(kwargs.get("_world")),
         cwd=cwd,
         environ=environ,
     )
@@ -48,9 +49,12 @@ def lint_knowledge_base_impl(
     paths: list[str] | None = None,
     *,
     max_issues: int = 200,
+    include_world: bool = False,
     cwd: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     _, store = build_runtime_context(cwd=cwd, environ=environ)
     runtime_cwd = Path(cwd).expanduser().resolve() if cwd is not None else store.project.project_root
-    return lint_knowledge_base(store, paths=paths, max_issues=max_issues, cwd=runtime_cwd)
+    return lint_knowledge_base(
+        store, paths=paths, max_issues=max_issues, include_world=include_world, cwd=runtime_cwd
+    )

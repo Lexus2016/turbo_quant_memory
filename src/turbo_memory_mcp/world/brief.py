@@ -9,11 +9,15 @@ from .episodes import has_mismatch, is_trusted
 from .schema import (
     CONFIRMED,
     DEGRADED,
+    EFFECTS_EXTERNAL,
     HYPOTHESIS,
     KIND_MAP_NODE,
     KIND_PROCEDURE,
     KIND_RULE,
+    LEARN_URGENT,
+    SOURCE_HUMAN,
     VERIFIED,
+    WorldError,
     estimate_tokens,
 )
 from .store import WorldStore
@@ -27,13 +31,21 @@ _SECTIONS = (
     ("failures", "KNOWN FAILURES AND CORRECTIONS (newer than the rules above; they win on conflict)"),
     ("hypotheses", "HYPOTHESES (unverified, check before relying on them)"),
 )
+# How much of a rule its line carries. A crowded brief shortens every rule before it drops any:
+# what to do is worth more than why, and the rest is one get_world_element away.
+FULL, WITHOUT_WHY, ESSENTIAL = range(3)
+_SHORTENED = {WITHOUT_WHY: "WHY is left out", ESSENTIAL: "WHY and CHECK are left out"}
 _OVERFLOW_HEADER = "NOT SHOWN (get_world_element):"
 # What an overflowing brief keeps free for the list of what it left out.
 _OVERFLOW_SHARE = 0.2
 _RELEVANT_SCORE = 0.25
 _UNRELATED_SCORE = 0.15
-_MAX_FAILURES = 5
+_MAX_CORRECTIONS = 5
+_MAX_MISMATCHES = 3
 _MAX_FEEDBACK_CHARS = 700
+# How far a correction may shrink in a crowded brief, and the share of the budget corrections may take.
+_FEEDBACK_LIMITS = (_MAX_FEEDBACK_CHARS, 350, 160, 80)
+_CORRECTION_SHARE = 0.6
 
 
 def _one_line(text: str, limit: int | None = None) -> str:
@@ -41,15 +53,17 @@ def _one_line(text: str, limit: int | None = None) -> str:
     return line if limit is None or len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
-def _rule_line(element: Mapping[str, Any]) -> str:
+def _rule_line(element: Mapping[str, Any], detail: int) -> str:
     content = element["content"]
-    line = f"- {element['key']}: WHEN {content['when']} THEN {content['then']} WHY {content['why']}"
+    line = f"- {element['key']}: WHEN {content['when']} THEN {content['then']}"
+    if detail == FULL:
+        line += f" WHY {content['why']}"
     if content["exceptions"]:
         line += f" EXCEPT {'; '.join(content['exceptions'])}"
-    return _one_line(f"{line} CHECK {content['acceptance']}")
+    return _one_line(line if detail == ESSENTIAL else f"{line} CHECK {content['acceptance']}")
 
 
-def _map_line(element: Mapping[str, Any]) -> str:
+def _map_line(element: Mapping[str, Any], _detail: int) -> str:
     content = element["content"]
     actions = []
     for action in content["actions"]:
@@ -73,34 +87,41 @@ def _schema_line(schema: Mapping[str, Any]) -> str:
     return "{" + ", ".join(fields) + "}"
 
 
-def _procedure_line(element: Mapping[str, Any]) -> str:
+def _procedure_line(element: Mapping[str, Any], _detail: int) -> str:
     content = element["content"]
     line = f"- {element['key']}: {content['goal']} IN {_schema_line(content['input_schema'])}"
     line += f" OUT {_schema_line(content['output_schema'])}"
-    if content["effects"] == "external":
+    if content["effects"] == EFFECTS_EXTERNAL:
         approved = element.get("approval") is not None
         line += " EXTERNAL EFFECTS" + ("" if approved else ", needs the owner's `procedure approve`")
     return _one_line(line)
 
 
-def _failure_line(episode: Mapping[str, Any]) -> str:
-    when = str(episode["closed_at"])[:10]
+def _failure_line(episode: Mapping[str, Any], limit: int) -> str:
+    """A correction or a mismatch in at most about ``limit`` characters; the reviewer's words come first."""
+
     parts = []
     if episode["feedback"]:
-        parts.append(_one_line(episode["feedback"], _MAX_FEEDBACK_CHARS))
+        parts.append(_one_line(episode["feedback"], limit))
+    missed = [item for item in episode["observations"] if not item["match"]]
+    if parts and limit == min(_FEEDBACK_LIMITS):
+        missed = []  # at the smallest size the reviewer's words say more than the details around them
+    room = max(limit // 4, 20)
     parts.extend(
-        f"expected {_one_line(item['expected'], 160)}, got {_one_line(item['actual'], 160)}"
-        for item in episode["observations"] if not item["match"]
+        f"expected {_one_line(item['expected'], room)}, got {_one_line(item['actual'], room)}"
+        for item in missed[:_MAX_MISMATCHES]
     )
+    if len(missed) > _MAX_MISMATCHES:
+        parts.append(f"and {len(missed) - _MAX_MISMATCHES} more mismatches")
     label = f"correction from {episode['outcome_source']}" if is_trusted(episode) else "unjudged"
-    return f"- [{when}, {label}] {'; '.join(parts)}"
+    return f"- [{str(episode['closed_at'])[:10]}, {label}] {'; '.join(parts)}"
 
 
-def element_line(element: Mapping[str, Any]) -> tuple[str, str]:
+def element_line(element: Mapping[str, Any], detail: int) -> tuple[str, str]:
     """The brief section an element belongs to and its line there."""
 
     kind, status = element["kind"], element["status"]
-    line = {KIND_RULE: _rule_line, KIND_MAP_NODE: _map_line, KIND_PROCEDURE: _procedure_line}[kind](element)
+    line = {KIND_RULE: _rule_line, KIND_MAP_NODE: _map_line, KIND_PROCEDURE: _procedure_line}[kind](element, detail)
     if status == HYPOTHESIS:
         return "hypotheses", line
     if status == DEGRADED:
@@ -114,27 +135,26 @@ def usable(element: Mapping[str, Any]) -> bool:
     return element["status"] in {CONFIRMED, HYPOTHESIS, VERIFIED, DEGRADED}
 
 
-def unlearned_failures(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+def unlearned_corrections(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Closed tasks whose correction or mismatch is not in the model yet, newest first.
 
     This is what carries a correction from one task into the next even when the
-    agent has not consolidated it.
+    agent has not consolidated it. A person's remark on an accepted result
+    belongs here too; a check that merely says "accepted" does not.
     """
 
     recent = sorted(queue["pending"].items(), key=lambda item: str(item[1]["closed_at"]), reverse=True)
-    failures = []
+    corrections = []
     for episode_id, entry in recent:
-        if entry["state"] != "urgent":
-            continue
         try:
             episode = world.read_episode(episode_id)
-        except ValueError:
+        except WorldError:
+            continue
+        if entry["state"] != LEARN_URGENT and episode["outcome_source"] != SOURCE_HUMAN:
             continue
         if episode["feedback"] or has_mismatch(episode):
-            failures.append(episode)
-        if len(failures) == _MAX_FAILURES:
-            break
-    return failures
+            corrections.append(episode)
+    return corrections
 
 
 def rank(
@@ -169,68 +189,100 @@ def rank(
 
 
 def build_brief(
-    elements: Sequence[dict[str, Any]], failures: Sequence[Mapping[str, Any]], *,
+    elements: Sequence[dict[str, Any]], corrections: Sequence[Mapping[str, Any]], *,
     budget_tokens: int, already_given: int = 0, unrelated: int = 0,
 ) -> tuple[str, list[str]]:
-    """Render the brief within ``budget_tokens``; returns it with the ids of the elements shown in full.
+    """Render the brief within ``budget_tokens``; returns it with the ids of what it shows in full.
 
-    ``elements`` come most relevant first. The sections keep the order the
-    specification sets, but corrections claim their room first: they are the
-    newest knowledge and nothing else in the model repeats them.
+    ``elements`` come most relevant first, ``corrections`` newest first. The
+    sections keep the order the specification sets, but corrections claim their
+    room first: they are the newest knowledge and nothing in the model repeats
+    them. Whatever does not fit is named or counted, never dropped in silence.
     """
 
-    lines: dict[str, list[str]] = {name: [] for name, _ in _SECTIONS}
-    lines["failures"] = [_failure_line(episode) for episode in failures]
-    placed = [(element, *element_line(element)) for element in elements]
-    notes = []
+    notes: list[str] = []
     if already_given:
         notes.append(f"{already_given} elements given earlier in this session still apply (full=true repeats them).")
     if unrelated:
         notes.append(f"{unrelated} elements of other task types: semantic_search(source_filter='world').")
 
-    def render(shown: Mapping[str, Sequence[str]], overflow: Sequence[str]) -> str:
+    def render(shown: Mapping[str, Sequence[str]], overflow: Sequence[str], extra: Sequence[str] = ()) -> str:
         parts = [_HEADER]
         for name, title in _SECTIONS:
             if shown[name]:
                 parts.extend([title, *shown[name]])
         if overflow:
             parts.extend([_OVERFLOW_HEADER, *overflow])
-        return "\n".join([*parts, *notes])
+        return "\n".join([*parts, *notes, *extra])
 
-    full = {name: list(items) for name, items in lines.items()}
-    for _, section, line in placed:
-        full[section].append(line)
-    text = render(full, [])
-    if estimate_tokens(text) <= budget_tokens:
-        return text, [element["id"] for element, _, _ in placed]
+    def fits(text: str, share: float = 1.0) -> bool:
+        return estimate_tokens(text) <= int(budget_tokens * share)
 
-    shown: dict[str, list[str]] = {name: [] for name, _ in _SECTIONS}
-    room = int(budget_tokens * (1 - _OVERFLOW_SHARE))
-    for line in lines["failures"]:
-        shown["failures"].append(line)
-        if estimate_tokens(render(shown, [])) > room:
-            shown["failures"].pop()
+    visible = corrections[:_MAX_CORRECTIONS]
+    hidden = len(corrections) - len(visible)
+    for detail in (FULL, WITHOUT_WHY, ESSENTIAL):
+        whole = _by_section([element_line(element, detail) for element in elements])
+        whole["failures"] = [*(_failure_line(episode, _MAX_FEEDBACK_CHARS) for episode in visible), *whole["failures"]]
+        extra = [_more_corrections(hidden)] if hidden else []
+        if detail != FULL:
+            extra.append(f"To save room {_SHORTENED[detail]}: get_world_element has them.")
+        text = render(whole, [], extra)
+        if fits(text):
+            return text, [*(element["id"] for element in elements), *(episode["id"] for episode in visible)]
+
+    shown = _by_section([])
     given: list[str] = []
-    left_out: list[dict[str, Any]] = []
+    for position, episode in enumerate(visible):
+        for limit in _FEEDBACK_LIMITS:
+            line = _failure_line(episode, limit)
+            shown["failures"].append(line)
+            if fits(render(shown, []), _CORRECTION_SHARE):
+                if line == _failure_line(episode, _MAX_FEEDBACK_CHARS):
+                    given.append(episode["id"])
+                break
+            shown["failures"].pop()
+        else:
+            hidden += len(visible) - position
+            break
+    extra = [_more_corrections(hidden)] if hidden else []
+    if elements:
+        extra.append(f"To save room {_SHORTENED[ESSENTIAL]}: get_world_element has them.")
     order = [name for name, _ in _SECTIONS]
-    for element, section, line in sorted(placed, key=lambda item: order.index(item[1])):
+    left_out: list[dict[str, Any]] = []
+    for element, (section, line) in sorted(
+        ((element, element_line(element, ESSENTIAL)) for element in elements), key=lambda item: order.index(item[1][0])
+    ):
         shown[section].append(line)
-        if estimate_tokens(render(shown, [])) > room:
+        if fits(render(shown, [], extra), 1 - _OVERFLOW_SHARE):
+            given.append(element["id"])
+        else:
             shown[section].pop()
             left_out.append(element)
-        else:
-            given.append(element["id"])
     overflow = [f"- {element['id']} {element['title']}" for element in left_out]
-    text = render(shown, overflow)
+    text = render(shown, overflow, extra)
     dropped = 0
-    while overflow and estimate_tokens(text) > budget_tokens:
+    while overflow and not fits(text):
         overflow.pop()
         dropped += 1
-        text = render(shown, [*overflow, f"- and {dropped} more"])
-    if estimate_tokens(text) > budget_tokens:
-        # A budget too small even for the notes: keep the header alone rather than overrun it.
-        text = _HEADER if not given else render(shown, []).removesuffix("\n".join(["", *notes]) if notes else "")
+        text = render(shown, [*overflow, f"- and {dropped} more"], extra)
+    # A budget too small even for that keeps what matters most: the correction, or the fact that there is one.
+    for smaller in ([*extra[:1]] if hidden else [], []):
+        if fits(text):
+            break
+        notes.clear()
+        text = render(shown, [], smaller)
     return text, given
 
 
-__all__ = ["RUN_COMMAND", "build_brief", "rank", "unlearned_failures", "usable"]
+def _by_section(lines: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {name: [] for name, _ in _SECTIONS}
+    for section, line in lines:
+        sections[section].append(line)
+    return sections
+
+
+def _more_corrections(count: int) -> str:
+    return f"{count} more corrections wait: read consolidation_queue before you start."
+
+
+__all__ = ["RUN_COMMAND", "build_brief", "rank", "unlearned_corrections", "usable"]

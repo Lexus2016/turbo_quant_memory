@@ -169,6 +169,7 @@ def lint_knowledge_base(
     paths: Sequence[str] | None = None,
     *,
     max_issues: int = 200,
+    include_world: bool = False,
     cwd: Path | str | None = None,
 ) -> dict[str, object]:
     """Scan Markdown roots and report structural knowledge-base issues."""
@@ -318,7 +319,7 @@ def lint_knowledge_base(
             },
         )
     near_duplicate_count = len(near_duplicates)
-    world_issues = _scan_world_model(store)
+    world_issues = _scan_world_model(store) if include_world else []
     for issue in world_issues:
         _append_issue(issues, normalized_limit, issue)
     total_issue_count = (
@@ -345,7 +346,7 @@ def lint_knowledge_base(
             "duplicate_title_count": duplicate_title_count,
             "stale_episodic_note_count": stale_episodic_count,
             "near_duplicate_note_count": near_duplicate_count,
-            **({"world_issue_count": len(world_issues)} if WorldStore(store).exists() else {}),
+            **({"world_issue_count": len(world_issues)} if include_world else {}),
         },
         "issues": issues,
     }

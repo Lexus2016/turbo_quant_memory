@@ -103,9 +103,9 @@ class Batch:
                 return False
             root = memory.project.project_root.resolve()
             path = (root / Path(target)).resolve()
-            if not path.is_relative_to(root) or not path.exists():
+            if not path.is_relative_to(root) or not path.is_file():
                 raise FileNotFoundError(target)
-        except (FileNotFoundError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             raise WorldError(
                 ERR_MISSING_EVIDENCE, f"evidence {kind}:{target[:120]} does not exist in this project",
                 "Refer to an existing episode, project note or file inside the project folder.",
@@ -257,8 +257,8 @@ class Batch:
         if restore is not None:
             if op.get("content") is not None:
                 raise invalid("pass either content or restore_version, not both")
-            if isinstance(restore, bool) or not isinstance(restore, int):
-                raise invalid("restore_version must be a version number")
+            if isinstance(restore, bool) or not isinstance(restore, int) or not 1 <= restore <= entry["version"]:
+                raise invalid(f"restore_version must be a version number from 1 to {entry['version']}")
             changes: Any = self.world.read_version(element_id, restore)["content"]
         else:
             changes = op.get("content")
@@ -316,6 +316,7 @@ class Batch:
     def _judge(self, name: str, op: Mapping[str, Any], evidence: list[str], trusted: bool, reason: str) -> str:
         element_id, entry = self._active(op)
         kind = entry["kind"]
+        is_news = not set(evidence) <= set(entry["evidence"])  # the same verdict cited again adds no weight
         entry["evidence"] = list(dict.fromkeys([*entry["evidence"], *evidence]))
         entry["updated_at"] = stamp()
         self._add_task_types(entry, evidence)
@@ -331,11 +332,12 @@ class Batch:
                     ERR_MISSING_EVIDENCE, "confirm needs an episode judged by a person or a check",
                     "Your own judgement cannot confirm an element. Cite an episode with outcome_source human or check.",
                 )
-            self._note_confirmation(entry, trusted, fresh=False)
+            if is_news:
+                self._note_confirmation(entry, trusted, fresh=False)
             if entry["status"] != CONFIRMED:
                 set_status(entry, CONFIRMED, reason=reason or "confirmed")
             return element_id
-        entry["contradictions"] = int(entry["contradictions"]) + 1
+        entry["contradictions"] = int(entry["contradictions"]) + is_news
         # An untrusted objection is counted and shown, but does not hide a rule a person confirmed.
         if (trusted or entry["status"] == HYPOTHESIS) and entry["status"] != CONTRADICTED:
             set_status(entry, CONTRADICTED, reason=reason or "contradicted")

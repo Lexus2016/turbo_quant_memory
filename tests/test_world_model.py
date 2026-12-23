@@ -52,7 +52,8 @@ def test_an_element_without_evidence_is_not_stored(world: World) -> None:
     assert not world.store.exists()
 
 
-@pytest.mark.parametrize("ref", ["episode:ep-missing", "note:missing", "file:missing.md", "file:../outside.md", "gossip"])
+@pytest.mark.parametrize("ref", ["episode:ep-missing", "note:missing", "file:missing.md", "file:../outside.md", "file:.", "gossip",
+                                 "file:" + "a" * 400, "note:" + "a" * 400, "episode:" + "a" * 400])
 def test_evidence_must_exist_in_the_project(world: World, ref: str) -> None:
     (world.root.parent / "outside.md").write_text("x", encoding="utf-8")
     answer = world("update_world_model", ops=[{**_create(), "evidence": [ref]}])
@@ -279,6 +280,51 @@ def test_a_failure_before_the_commit_point_leaves_the_previous_version(
     answer = world("update_world_model", episode_ids=[episode],
                    ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "y"}}])
     assert answer["applied"][0]["version"] == 2
+
+
+def _create_many(home: str, start: Any, prefix: str) -> None:
+    world = World(Path(home), session=prefix)
+    episode = world.reviewed("many")
+    start.wait(30)
+    for number in range(25):
+        world("update_world_model", ops=[_create(f"{prefix}-{number}")], episode_ids=[episode])
+
+
+def test_processes_adding_different_elements_lose_none(world: World) -> None:
+    """Every batch rewrites the one index file: without the file lock some of these 75 would vanish."""
+    context = multiprocessing.get_context("spawn")
+    start = context.Event()
+    workers = [context.Process(target=_create_many, args=(str(world.root.parent), start, name)) for name in "abc"]
+    for worker in workers:
+        worker.start()
+    time.sleep(1.0)
+    start.set()
+    for worker in workers:
+        worker.join(60)
+    assert len(world.store.read_index()) == 75
+
+
+def test_a_lost_index_or_a_damaged_version_is_reported_as_damage(world: World) -> None:
+    world.rule()
+    element_id = world.rule("other")["id"]
+    episode = world.reviewed("x")
+    world.store.version_path(element_id, 1).write_text("{", encoding="utf-8")
+    assert world("get_world_element", id="other")["code"] == "model_damaged"
+    assert world("update_world_model", ops=[_create("other")], episode_ids=[episode])["code"] == "model_damaged"
+    assert world("get_world_element", id="slot")["status"] == "ok"
+    world.store.index_path.unlink()
+    assert world("update_world_model", ops=[_create("slot")], episode_ids=[episode])["code"] == "model_damaged"
+
+
+def test_versions_a_crash_left_behind_are_not_part_of_the_model(world: World) -> None:
+    element_id = world.rule()["id"]
+    source = world.store.version_path(element_id, 1)
+    world.store.version_path(element_id, 2).write_bytes(source.read_bytes())
+    assert world("get_world_element", id="slot", version=2)["code"] == "not_found"
+    for version in (0, 2, 10**400):
+        episode = world.reviewed("x")
+        op = {"op": "revise", "key": "slot", "expected_version": 1, "restore_version": version}
+        assert world("update_world_model", ops=[op], episode_ids=[episode])["code"] == "invalid_schema"
 
 
 def _write_forever(home: str, ready: Any) -> None:

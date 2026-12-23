@@ -63,7 +63,10 @@ def mirror_world_element(memory: MemoryStore, element: Mapping[str, Any], *, pro
 
 
 def is_trusted_row(row: Mapping[str, Any]) -> bool:
-    return any(tag in TRUSTED_STATUSES for tag in row.get("tags") or [])
+    """Read the status from its place in ``tags``; a task type may well be called "confirmed"."""
+
+    tags = row.get("tags") or []
+    return len(tags) > 1 and tags[1] in TRUSTED_STATUSES
 
 
 def card_fields(element: Mapping[str, Any]) -> dict[str, Any]:

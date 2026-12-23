@@ -152,9 +152,9 @@ def _worth_keeping(event: dict[str, Any]) -> bool:
     return event.get("subtype") != "thinking_tokens"
 
 
-def _run_session(args: argparse.Namespace, workspace: Path, storage: Path, port: int, transcript: Path) -> str:
+def _run_session(args: argparse.Namespace, workspace: Path, storage: Path, transcript: Path) -> str:
     """Run one agent session; returns why it ended: ``restart``, ``limit`` or ``done``."""
-    env = {**os.environ, "STUDIO_URL": f"http://127.0.0.1:{port}", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
     for name in [key for key in env if key.startswith(("TQMEMORY_", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"))]:
         env.pop(name)
     # `turbo-memory-mcp procedure ...` run by the agent must reach the server under test.
@@ -215,15 +215,20 @@ def _run_phase(args: argparse.Namespace) -> None:
             shutil.copytree(learned, storage, ignore=shutil.ignore_patterns("*.lock", "daemon*", "*.sock"))
     if not workspace.exists():
         shutil.copytree(args.kit / "agent_workspace", workspace)
+    client = workspace / "studio.py"
+    original = (args.kit / "agent_workspace" / "studio.py").read_text(encoding="utf-8")
     storage.mkdir(parents=True, exist_ok=True)
     transcripts = args.work / "transcripts"
     transcripts.mkdir(parents=True, exist_ok=True)
     studio, port = _start_studio(args.kit, args.run, args.phase, args.attempt)
+    # Parallel attempts need their own ports. The port goes into the copied client, not into
+    # STUDIO_URL: a procedure passes only PATH, HOME and the locale on to the commands it runs.
+    client.write_text(original.replace("http://127.0.0.1:8765", f"http://127.0.0.1:{port}"), encoding="utf-8")
     try:
         while True:
             part = len(list(transcripts.glob(f"{args.run}.{args.phase}.{args.attempt}.*.jsonl"))) + 1
             transcript = transcripts / f"{args.run}.{args.phase}.{args.attempt}.{part}.jsonl"
-            reason = _run_session(args, workspace, storage, port, transcript)
+            reason = _run_session(args, workspace, storage, transcript)
             count = len(_done_ids(args.kit, args.run, args.phase, args.attempt))
             print(f"{args.run} {label} session {part}: {reason}, {count} items done", flush=True)
             if reason != "restart":

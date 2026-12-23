@@ -30,7 +30,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ..file_lock import exclusive_file_lock
+from ..file_lock import DEFAULT_LOCK_TIMEOUT_SECONDS, exclusive_file_lock
 from ..identity import _ensure_safe_id
 from .schema import (
     EPISODE_RETENTION_DAYS,
@@ -50,6 +50,10 @@ if TYPE_CHECKING:
     from ..store import MemoryStore
 
 HISTORY_LIMIT = 100
+_ENTRY_FIELDS = frozenset(
+    {"kind", "key", "title", "version", "status", "evidence", "task_types", "confirmations", "contradictions",
+     "last_confirmed_at", "created_at", "updated_at"}
+)
 
 
 def now() -> datetime:
@@ -135,17 +139,25 @@ class WorldStore:
         return self.root / "sessions" / f"{_ensure_safe_id(session_id, field='session id')}.json"
 
     def exists(self) -> bool:
-        return self.index_path.exists()
+        """Whether the project has any element. A damaged model exists: nobody may mistake it for an empty one."""
+
+        try:
+            return bool(self.read_index())
+        except WorldError:
+            return True
 
     @contextmanager
-    def lock(self) -> Iterator[None]:
+    def lock(self, timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
         """Serialize writers across processes. Not reentrant."""
 
-        with exclusive_file_lock(self.root / ".lock"):
+        with exclusive_file_lock(self.root / ".lock", timeout=timeout):
             if not self.manifest_path.exists():
                 # The project may have no notes yet; its bucket still needs a manifest to be listed and reconciled.
                 if self.memory.read_project_manifest() is None:
                     self.memory.write_project_manifest()
+                # An empty index first: from here on a missing one means it was lost, not that nothing was learned.
+                if not self.index_path.exists():
+                    self.commit_index({})
                 _write_json(self.manifest_path, {"format_version": WORLD_FORMAT_VERSION, "updated_at": stamp()})
             yield
 
@@ -158,9 +170,16 @@ class WorldStore:
             data = _read_json(self.index_path)
         except ValueError as exc:
             raise self._damaged(str(exc)) from None
-        elements = data.get("elements") if data is not None else {}
+        if data is None:
+            if self.manifest_path.exists():
+                raise self._damaged("the file is missing")
+            return {}
+        elements = data.get("elements")
         if not isinstance(elements, dict):
             raise self._damaged("no element table")
+        for element_id, entry in elements.items():
+            if not isinstance(entry, dict) or not entry.keys() >= _ENTRY_FIELDS:
+                raise self._damaged(f"the entry {element_id} is incomplete")
         return elements
 
     def _damaged(self, detail: str) -> WorldError:
@@ -177,7 +196,15 @@ class WorldStore:
         _write_json(self.version_path(str(record["id"]), int(record["version"])), record)
 
     def read_version(self, element_id: str, version: int) -> dict[str, Any]:
-        record = _read_json(self.version_path(element_id, version))
+        try:
+            record = _read_json(self.version_path(element_id, version))
+        except OSError:
+            record = None  # an absurd version number makes an impossible file name
+        except ValueError as exc:
+            raise WorldError(
+                ERR_MODEL_DAMAGED, f"version {version} of {element_id} cannot be read: {exc}",
+                f"Tell the user: restore {self.version_path(element_id, version)} from a backup, or create the element anew.",
+            ) from None
         if record is None:
             raise WorldError(
                 ERR_NOT_FOUND, f"{element_id} has no version {version}", "Call get_world_element without a version."
@@ -216,7 +243,11 @@ class WorldStore:
     def element(self, element_id: str, entry: Mapping[str, Any], version: int | None = None) -> dict[str, Any]:
         """State and content of an element in one record; an older version carries its own content."""
 
-        record = self.read_version(element_id, int(version if version is not None else entry["version"]))
+        current = int(entry["version"])
+        if version is not None and version > current:
+            # A crash before the commit can leave such a file; it was never part of the model.
+            raise WorldError(ERR_NOT_FOUND, f"{element_id} has no version {version}", f"The latest is {current}.")
+        record = self.read_version(element_id, current if version is None else version)
         return {
             **{name: value for name, value in entry.items() if name != "history"},
             "id": element_id, "version": record["version"], "content": record["content"],
@@ -231,7 +262,7 @@ class WorldStore:
                 continue
             try:
                 records.append(self.element(element_id, entry))
-            except (OSError, ValueError):
+            except WorldError:
                 continue
         return records
 
@@ -257,8 +288,10 @@ class WorldStore:
     def read_episode(self, episode_id: str) -> dict[str, Any]:
         try:
             episode = _read_json(self.episode_path(episode_id))
-        except ValueError as exc:
-            raise WorldError(ERR_NOT_FOUND, f"episode {episode_id!r} is unreadable: {exc}", "Start a new task.") from None
+        except (OSError, ValueError) as exc:
+            raise WorldError(
+                ERR_NOT_FOUND, f"episode {episode_id[:80]!r} cannot be read ({type(exc).__name__})", "Start a new task."
+            ) from None
         if episode is None:
             raise WorldError(ERR_NOT_FOUND, f"no episode {episode_id!r}", "Use the episode_id that start_task returned.")
         return episode
@@ -335,8 +368,8 @@ class WorldStore:
             if episode["status"] == "closed" and episode["id"] not in cited and parse_stamp(episode["closed_at"]) < cutoff:
                 self.episode_path(str(episode["id"])).unlink(missing_ok=True)
                 removed += 1
-        if removed:
-            self.queue_path.unlink(missing_ok=True)  # derived; rebuilt from what is left
+        # The queue is derived. Rebuilding it here also finds episodes that a crash left open but unlisted.
+        self.queue_path.unlink(missing_ok=True)
         for session in self.list_sessions():
             if parse_stamp(session.get("last_call_at") or session["started_at"]) < cutoff:
                 self.session_path(str(session["id"])).unlink(missing_ok=True)
@@ -371,5 +404,5 @@ def list_world_records(memory: MemoryStore, project_id: str | None = None) -> li
         return []
     try:
         return world.active_elements()
-    except (OSError, ValueError):
+    except WorldError:
         return []

@@ -74,9 +74,14 @@ def semantic_search(
     limit: int,
     tier_filter: Sequence[str] | None = None,
     source_filter: str | None = None,
+    include_world: bool = False,
     sync_empty_project: bool = True,
 ) -> dict[str, Any]:
     """Search the mirror.
+
+    ``include_world`` adds world-model elements to an unfiltered search. It is
+    off for clients without the world model: another client of the project may
+    have built one, and they must not start receiving its cards.
 
     ``sync_empty_project=False`` is for callers that already refreshed the
     project index within a budget: an empty project mirror then means a
@@ -96,6 +101,8 @@ def semantic_search(
     # otherwise crowd decision/lesson notes out of the top ranks on
     # question-shaped queries — measured on this very repository.
     source_kinds: tuple[str, ...] | None = None
+    if not include_world and store.list_world_elements():
+        source_kinds = (NOTE_SOURCE_KIND, MARKDOWN_SOURCE_KIND)
     if source_filter is not None:
         resolved_source = source_filter.strip().lower()
         if resolved_source == "notes":
@@ -104,9 +111,7 @@ def semantic_search(
             source_kinds = (MARKDOWN_SOURCE_KIND,)
         elif resolved_source == "world":
             source_kinds = (WORLD_SOURCE_KIND,)
-        elif resolved_source in {"", "all"}:
-            source_kinds = None
-        else:
+        elif resolved_source not in {"", "all"}:
             raise ValueError(
                 f"Unsupported source_filter: {source_filter!r} (use 'notes', 'markdown', 'world' or 'all')"
             )

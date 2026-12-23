@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .brief import build_brief, rank, unlearned_failures
+from .brief import build_brief, rank, unlearned_corrections
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
 from .schema import (
     DEFAULT_BUDGET_TOKENS,
     KIND_PROCEDURE,
+    LEARN_DONE,
     LEARN_ROUTINE,
     LEARN_URGENT,
     LEARNING_BATCH,
@@ -21,26 +23,29 @@ from .schema import (
     OUTCOME_SUCCESS,
     REPEATS_FOR_PROCEDURE,
     RETIRED,
+    WorldError,
     estimate_tokens,
 )
+from .secret_guard import ensure_no_secrets
 from .store import WorldStore, enqueue, now, parse_stamp, stamp
 
 # Memory calls that belong to a task. Status, catalog and vault calls do not open one.
 TASK_TOOLS = frozenset(
     {"semantic_search", "hydrate", "recent_context", "remember_note", "get_related_entities", "link_entities"}
 )
-# World-model calls that may carry a reminder but never open an episode by themselves.
-WORLD_TOOLS = frozenset(
+# World-model calls that may carry a reminder. They never open an episode by themselves.
+REMINDER_TOOLS = frozenset(
     {"start_task", "record_observation", "finish_task", "get_world_element", "save_procedure", "world_model_status"}
 )
+_ATTACH_LOCK_SECONDS = 2.0
 _ASK = (
     "Consolidate these finished tasks with ONE update_world_model(ops, episode_ids) call, before your final answer or "
     "between tasks. Save only what will hold next time. Prefer revise or merge; create only when nothing covers it. "
     "If nothing is worth keeping, pass ops=[]."
 )
 _PROCEDURE_HINT = (
-    "This work keeps succeeding. If its steps are mechanical, write them once with save_procedure: code that turns the "
-    "input you collect into the finished result, tests taken from accepted cases, rule_keys of the rules it applies. "
+    "This work keeps succeeding. If its steps are mechanical, write them once with save_procedure: code that does all of "
+    "them, from gathering the data to the finished result, tests from accepted cases, rule_keys of the rules it applies. "
     "Then run `turbo-memory-mcp procedure test <key>`; next time one command replaces the steps."
 )
 _NUMBER_RE = re.compile(r"\d+")
@@ -89,12 +94,16 @@ def due_block(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> dict
         }
         if suggestions:
             block["procedure_candidates"] = suggestions[:1]
-        if estimate_tokens(str(block)) <= LEARNING_MAX_TOKENS:
+        if _size(block) <= LEARNING_MAX_TOKENS:
             return block
     block.pop("procedure_candidates", None)
-    while len(block["episodes"]) > 1 and estimate_tokens(str(block)) > LEARNING_MAX_TOKENS:
+    while len(block["episodes"]) > 1 and _size(block) > LEARNING_MAX_TOKENS:
         block["episodes"].pop()
     return block
+
+
+def _size(block: Mapping[str, Any]) -> int:
+    return estimate_tokens(json.dumps(block, ensure_ascii=False))
 
 
 def _episode_card(episode: Mapping[str, Any], text_limit: int) -> dict[str, Any]:
@@ -191,15 +200,14 @@ def compose_brief(
     ranked, unrelated = rank(elements, relevance_scores(world, goal) if elements else {}, goal=goal, task_type=task_type)
     given: dict[str, str] = {} if full else dict(session["given"])
     fresh = [element for element in ranked if given.get(element["id"]) != _state_mark(element)]
-    failures = [episode for episode in unlearned_failures(world, queue) if full or episode["id"] not in given]
+    corrections = [episode for episode in unlearned_corrections(world, queue) if full or episode["id"] not in given]
     text, shown = build_brief(
-        fresh, failures, budget_tokens=budget_tokens, already_given=len(ranked) - len(fresh), unrelated=unrelated,
+        fresh, corrections, budget_tokens=budget_tokens, already_given=len(ranked) - len(fresh), unrelated=unrelated,
     )
     marks = {element["id"]: _state_mark(element) for element in fresh}
-    given.update({element_id: marks[element_id] for element_id in shown})
-    given.update({episode["id"]: "seen" for episode in failures if episode["session_id"] == session["id"]})
+    given.update({shown_id: marks.get(shown_id, "seen") for shown_id in shown})
     session["given"] = given
-    return text, len(shown) + len(failures)
+    return text, len(fresh) + len(corrections)
 
 
 def _state_mark(element: Mapping[str, Any]) -> str:
@@ -212,50 +220,65 @@ def attach(
     """Add the ``learning`` block to one tool result, opening an episode on the first call of a task.
 
     ``context`` identifies the client session. Text results get trailing lines.
-    A hook payload is left alone: its shape belongs to the client.
+    A hook payload is left alone: its shape belongs to the client. Any call
+    keeps the session's open task alive.
     """
 
-    if tool not in TASK_TOOLS and tool not in WORLD_TOOLS:
+    learning = bool(context.get("learning", True))
+    opens = learning and tool in TASK_TOOLS
+    if not opens and not world.manifest_path.exists():
         return result
-    if not isinstance(result, (dict, str)) or (isinstance(result, dict) and "hookSpecificOutput" in result):
-        return result
+    carries = isinstance(result, str) or (isinstance(result, dict) and "hookSpecificOutput" not in result)
     block: dict[str, Any] = {}
-    with world.lock():
+    # A short wait: the result is ready, and whoever hangs on the lock must not hold it back.
+    with world.lock(timeout=_ATTACH_LOCK_SECONDS):
         session = begin_call(world, context)
         queue = world.read_queue()
-        changed = sweep_idle(world, queue) > 0
-        if tool in TASK_TOOLS:
-            episode_id = session["open_episode"]
-            if episode_id in queue["open"]:
-                queue["open"][episode_id] = stamp()
-            else:
-                goal = _clip(kwargs.get("query") or kwargs.get("title") or "", 600)
-                episode = open_episode(
-                    world, queue, goal=goal, task_type="", goal_source=GOAL_FROM_CALL, session=session,
-                )
-                text, facts = compose_brief(
-                    world, queue, session, goal=goal, task_type="", budget_tokens=DEFAULT_BUDGET_TOKENS, full=False,
-                )
-                if facts:
-                    block.update(episode_id=episode["id"], brief=text)
-            changed = True
-        if reminder_allowed(session):
-            due = due_block(world, queue)
-            if due is not None:
-                block["learning_due"] = due
-                session["due_at_call"] = session["calls"]
-        if tool == "finish_task" and "procedure_candidates" not in block.get("learning_due", {}):
-            offers = [item for item in repeated_work(world) if _offer_is_due(item["times"])]
-            if offers:
-                block["procedure_candidates"] = offers[:1]
-        if changed:
-            world.write_queue(queue)
+        sweep_idle(world, queue)
+        if session["open_episode"] in queue["open"]:
+            queue["open"][session["open_episode"]] = stamp()
+        elif opens and carries:
+            goal = _safe_goal(kwargs.get("query") or kwargs.get("title") or "")
+            text, facts = compose_brief(
+                world, queue, session, goal=goal, task_type="", budget_tokens=DEFAULT_BUDGET_TOKENS, full=False,
+            )
+            episode = open_episode(world, queue, goal=goal, task_type="", goal_source=GOAL_FROM_CALL, session=session)
+            if facts:
+                block.update(episode_id=episode["id"], brief=text)
+        if learning and carries and tool in (TASK_TOOLS | REMINDER_TOOLS):
+            _add_reminders(world, queue, session, tool, block)
+        world.write_queue(queue)
         world.write_session(session)
     if not block:
         return result
     if isinstance(result, str):
         return f"{result}\n\n{render_block(block)}"
     return {**result, "learning": block}
+
+
+def _add_reminders(
+    world: WorldStore, queue: Mapping[str, Mapping[str, Any]], session: dict[str, Any], tool: str, block: dict[str, Any]
+) -> None:
+    if reminder_allowed(session):
+        due = due_block(world, queue)
+        if due is not None:
+            block["learning_due"] = due
+            session["due_at_call"] = session["calls"]
+    if tool == "finish_task" and "procedure_candidates" not in block.get("learning_due", {}):
+        offers = [item for item in repeated_work(world) if _offer_is_due(item["times"])]
+        if offers:
+            block["procedure_candidates"] = offers[:1]
+
+
+def _safe_goal(text: Any) -> str:
+    """The goal of a task nobody named, from the call that opened it; empty if it holds a credential."""
+
+    goal = _clip(str(text), 600)
+    try:
+        ensure_no_secrets(goal)
+    except WorldError:
+        return ""
+    return goal
 
 
 def begin_call(world: WorldStore, context: Mapping[str, Any]) -> dict[str, Any]:
@@ -295,9 +318,9 @@ def mark_learned(world: WorldStore, queue: dict[str, dict[str, Any]], episode_id
     learned = 0
     for episode_id in episode_ids:
         episode = world.read_episode(episode_id)
-        if episode["status"] != "closed" or episode["learning"] == "done":
+        if episode["status"] != "closed" or episode["learning"] == LEARN_DONE:
             continue
-        episode["learning"] = "done"
+        episode["learning"] = LEARN_DONE
         world.write_episode(episode)
         enqueue(queue, episode)
         learned += 1

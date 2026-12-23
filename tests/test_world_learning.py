@@ -83,6 +83,177 @@ def test_a_checked_match_confirms_a_hypothesis_and_an_unjudged_one_does_not(worl
         assert world("get_world_element", id="slot")["element"]["status"] == expected
 
 
+@pytest.mark.parametrize("outcome", ["failure", "unknown"])
+def test_a_match_confirms_nothing_unless_the_result_was_found_right(world: World, outcome: str) -> None:
+    world.rule(source="agent")
+    world("start_task", goal="publish")
+    world("record_observation", expected="x", actual="x", element_id="slot")
+    world("finish_task", outcome=outcome, outcome_source="human", feedback="everything is wrong")
+    element = world("get_world_element", id="slot")["element"]
+    assert (element["status"], element["confirmations"]) == ("hypothesis", 0)
+
+
+@pytest.mark.parametrize(("actual", "before"), [("same", "hypothesis"), ("different", "hypothesis")])
+def test_an_observation_speaks_only_for_the_version_it_was_made_on(world: World, actual: str, before: str) -> None:
+    world.rule(source="agent")
+    world("start_task", goal="publish")
+    world("record_observation", expected="same", actual=actual, element_id="slot")
+    other = world.session("s2")
+    own = other.reviewed("rewrite", source="agent")
+    other("update_world_model", episode_ids=[own],
+          ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "text nobody has seen"}}])
+    outcome = "success" if actual == "same" else "failure"
+    done = world("finish_task", outcome=outcome, outcome_source="human", feedback="verdict")
+    assert "status_changes" not in done
+    assert world("get_world_element", id="slot")["element"]["status"] == before
+
+
+@pytest.mark.parametrize("removal", [{"op": "retire", "key": "slot"},
+                                     {"op": "merge", "kind": "rule", "key": "all", "sources": ["slot"], "content": RULE}])
+def test_a_correction_survives_when_its_rule_is_gone(world: World, removal: dict[str, Any]) -> None:
+    world.rule()
+    world("start_task", goal="publish")
+    world("record_observation", expected="18:00", actual="19:45", element_id="slot")
+    other = world.session("s2")
+    other("update_world_model", ops=[removal], episode_ids=[other.reviewed("cleanup")])
+    done = world("finish_task", outcome="failure", outcome_source="human", feedback="Use 19:45")
+    assert done["status"] == "ok"
+    assert "Use 19:45" in world.session("s3")("start_task", goal="publish")["brief"]
+
+
+def test_an_unknown_verdict_is_no_verdict(world: World) -> None:
+    episode = world.reviewed("not looked yet", outcome="unknown")
+    answer = world("update_world_model", episode_ids=[episode],
+                   ops=[{"op": "create", "kind": "rule", "key": "slot", "content": RULE}])
+    assert answer["applied"][0]["status"] == "hypothesis"
+    assert world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[episode])["status"] == "error"
+
+
+def test_a_persons_remark_on_an_accepted_result_reaches_the_next_brief(world: World) -> None:
+    world.reviewed("fine, but next time use 19:30", outcome="success")
+    world.reviewed("accepted: true", outcome="success", source="check")
+    brief = world.session("s2")("start_task", goal="publish")["brief"]
+    assert "next time use 19:30" in brief and "accepted: true" not in brief
+
+
+def test_the_same_verdict_counts_once(world: World) -> None:
+    world.rule()
+    world("start_task", goal="publish")
+    world("record_observation", expected="a", actual="b", element_id="slot")
+    episode = world("finish_task", outcome="success", outcome_source="agent")["episode_id"]
+    assert world("get_world_element", id="slot")["element"]["contradictions"] == 1
+    world("finish_task", episode_id=episode, outcome="failure", outcome_source="human", feedback="wrong")
+    element = world("get_world_element", id="slot")["element"]
+    assert (element["contradictions"], element["status"]) == (1, "contradicted")
+
+    judged = world.reviewed("it is right after all")
+    for _ in range(3):
+        world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[judged])
+    assert world("get_world_element", id="slot")["element"]["confirmations"] == 2
+
+
+def test_an_unjudged_mismatch_is_urgent_and_an_unjudged_match_counts_nothing(world: World) -> None:
+    world.rule(source="agent")
+    for actual, state in (("same", "routine"), ("other", "urgent")):
+        world("start_task", goal="publish")
+        world("record_observation", expected="same", actual=actual, element_id="slot")
+        assert world("finish_task", outcome="success", outcome_source="agent")["learning_state"] == state
+    element = world("get_world_element", id="slot")["element"]
+    assert (element["confirmations"], element["contradictions"]) == (0, 1)
+
+
+def test_a_credential_in_a_search_query_never_becomes_a_goal(world: World) -> None:
+    token = "ghp_" + "a1B2" * 10
+    world("semantic_search", query=f"use {token}")
+    files = [path for path in world.store.root.rglob("*") if path.is_file()]
+    assert files and not any(token in path.read_text(encoding="utf-8") for path in files)
+
+
+def test_long_corrections_are_shortened_or_counted_never_dropped(world: World) -> None:
+    world("start_task", goal="t")
+    for number in range(12):
+        world("record_observation", expected=f"{number} " + "очікування " * 40, actual="дійсність " * 40)
+    world("finish_task", outcome="failure", outcome_source="human", feedback="Use 19:45 " + "довге пояснення " * 60)
+    reader = world.session("s2")
+    small = reader("start_task", goal="t", budget_tokens=200)["brief"]
+    assert "Use 19:45" in small and estimate_tokens(small) <= 200
+    later = reader("start_task", goal="t")["brief"]
+    assert "Use 19:45" in later and "9 more mismatches" in later  # it was cut before, so it comes again in full
+    assert "Use 19:45" not in reader("start_task", goal="t")["brief"]
+
+    for number in range(8):
+        world.reviewed(f"correction {number}")
+    assert "4 more corrections wait" in world.session("s3")("start_task", goal="t")["brief"]
+
+
+@pytest.mark.parametrize("tool", ["get_world_element", "world_model_status", "consolidation_queue", "health"])
+def test_any_call_keeps_the_task_alive(world: World, monkeypatch: pytest.MonkeyPatch, tool: str) -> None:
+    world.rule()
+    episode = world("start_task", goal="long work")["episode_id"]
+    real = store_module.now
+    for minutes in (20, 40):
+        for module in (store_module, episodes_module):
+            monkeypatch.setattr(module, "now", lambda minutes=minutes: real() + timedelta(minutes=minutes))
+        world(tool, **({"id": "slot"} if tool == "get_world_element" else {}))
+    assert world.store.read_episode(episode)["status"] == "open"
+
+
+def test_clients_without_the_model_get_the_same_results_as_before(world: World) -> None:
+    world("remember_note", title="TikTok", content="publishing notes", kind="lesson")
+    plain = world.session("plain")
+    plain.context = {}
+    before = plain("semantic_search", query="publishing to TikTok"), plain("lint_knowledge_base")["summary"]
+    world.rule()
+    world("semantic_search", query="warm the index")
+    after = plain("semantic_search", query="publishing to TikTok"), plain("lint_knowledge_base")["summary"]
+    assert after == before
+
+
+def test_world_rows_missing_from_the_index_are_repaired(world: World) -> None:
+    world.rule()
+    world.rule("naming", then="use the week number")
+    world("remember_note", title="n", content="c", kind="lesson")
+    from turbo_memory_mcp.retrieval_index import RetrievalIndex
+
+    index = RetrievalIndex(world.store.memory)
+    index.delete_items("project", [world("get_world_element", id="slot")["element"]["id"]])
+    found = world("semantic_search", query="publishing to TikTok", source_filter="world")["items"]
+    assert "slot" in {item["title"].split(":")[0] for item in found}
+
+
+def test_a_damaged_model_opens_no_stray_episodes(world: World) -> None:
+    world.rule()
+    before = len(world.store.list_episodes())
+    world.store.index_path.write_text('{"elements": {"rule-x": {}}}', encoding="utf-8")
+    reader = world.session("s2")
+    for _ in range(3):
+        assert reader("semantic_search", query="q")["status"] == "ok"
+    assert len(world.store.list_episodes()) == before
+
+
+def test_a_held_lock_delays_a_search_only_briefly(world: World) -> None:
+    import threading
+    import time
+
+    world.rule()
+    release, held = threading.Event(), threading.Event()
+
+    def _hold() -> None:
+        with world.store.lock():
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=_hold)
+    holder.start()
+    held.wait(5)
+    began = time.monotonic()
+    result = world.session("s2")("semantic_search", query="q")
+    took = time.monotonic() - began
+    release.set()
+    holder.join()
+    assert result["status"] == "ok" and "learning" not in result and took < 5
+
+
 def test_observations_on_a_closed_episode_are_refused(world: World) -> None:
     episode = world.reviewed("done")
     answer = world("record_observation", episode_id=episode, expected="a", actual="b")
@@ -209,8 +380,24 @@ def test_the_brief_never_exceeds_its_budget(world: World, budget: int, feedback_
     brief = world.session("s2")("start_task", goal="публікація", budget_tokens=budget)["brief"]
 
     assert estimate_tokens(brief) <= budget
-    if budget >= 400:
+    if budget in {400, 800}:
         assert "NOT SHOWN" in brief and "WHEN" in brief
+    if feedback_chars:
+        assert "correction" in brief  # shown, shortened or at least counted, never dropped in silence
+
+
+def test_a_crowded_brief_shortens_rules_before_it_drops_any(world: World) -> None:
+    episode = world.reviewed("many")
+    world("update_world_model", episode_ids=[episode], ops=[
+        {"op": "create", "kind": "rule", "key": f"rule-{number}",
+         "content": {"when": f"case {number}", "then": f"do {number}", "why": "a long explanation " * 6, "acceptance": "ok"}}
+        for number in range(12)
+    ])
+    roomy = world.session("a")("start_task", goal="case", budget_tokens=3000)["brief"]
+    tight = world.session("b")("start_task", goal="case", budget_tokens=400)["brief"]
+    assert "WHY a long" in roomy and "left out" not in roomy
+    assert "WHY a long" not in tight and "WHY is left out" in tight and "NOT SHOWN" not in tight
+    assert all(f"THEN do {number} CHECK ok" in tight for number in range(12))
 
 
 def test_brief_sections_keep_the_specified_order_and_mark_hypotheses(world: World) -> None:
@@ -431,8 +618,8 @@ def test_the_catalog_offers_the_tools_only_when_enabled(monkeypatch: pytest.Monk
 
 def test_the_token_estimate_is_not_below_real_use() -> None:
     text, _ = build_brief([], [], budget_tokens=100)
-    assert estimate_tokens(text) >= len(text) / 4
-    assert estimate_tokens("публікація") >= 5
+    assert estimate_tokens(text) >= len(text) / 2.25
+    assert estimate_tokens("публікація" * 10) >= 100 / 2.74
     assert estimate_tokens("") == 0
 
 
