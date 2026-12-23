@@ -89,10 +89,11 @@ _JSON_COMMENT_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|//[^\n]*|/\*.{0,8192}
 _JSON_COMMA_RE = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\Z))|,(?=\s*[}\]])', re.DOTALL)
 _YAML_RE = re.compile(r"^[ \t]*- |:(?:[ \t]|$)", re.MULTILINE)
 _COMMENT_RE = re.compile(r"[ \t]#.*")
+_INI_COMMENT_RE = re.compile(r"\s+[;#].*", re.DOTALL)
 _JSON = json.JSONDecoder(strict=False)
 _LABELS = ("name", "key", "parameterkey")
 _LABELLED = ("value", "parametervalue")
-_NO_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[A-Za-z])(?![uUxnrt])")  # SQL01\SQLEXPRESS
+_NO_ESCAPE_RE = re.compile(r"(?<!\\)\\(?=[A-Za-z])(?![nrt]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2})")  # SQL01\SQLEXPRESS
 _CONTINUED_RE = re.compile(r"\\\r?\n[ \t]*")
 _BASE64_RE = re.compile(r"(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{4,}={1,2}")
 _WRAPPED_RE = re.compile(r"\s*\n\s*")  # the base64 command breaks its lines at 76 characters
@@ -122,8 +123,9 @@ _MIN_PIECE_CHARS = 8
 _LONG_NAME_RE = re.compile(r"\d?[^\W\d_]{4,24}\d{0,4}[a-z]{0,2}")
 _BETWEEN_WORDS_RE = re.compile(r"[\s,;]+")
 _AROUND_PIECES = "*+%~^$!?.,:#@|/-_"
-_AROUND_WORDS = "@#<>()\"'!?*.:^~="  # also ^18.2.0 and >=3.11
+_AROUND_WORDS = "@#<>()\"'!?*.:^~=%"  # also ^18.2.0 and >=3.11
 _REFERENCE_RE = re.compile(r"@?[\w.-]+(?:/[\w.-]+)+@v?[\w.-]+")  # actions/checkout@v4
+_PLUS_WORDS_RE = re.compile(r"(?:[A-Za-z]{2,}|\d{1,4})(?:\+(?:[A-Za-z]{2,}|\d{1,4}))+")  # ODBC+Driver+18, as URLs write spaces
 _SEPARATORS_RE = re.compile("[-_./:'\u2019&()\\\\]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
 _PIECE_RE = re.compile(
@@ -232,6 +234,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
     just like a whole value.
     """
 
+    value = value.removeprefix("\ufeff")  # Windows editors begin a file with it
     parts: list[str] = list(_random_pieces(value))
     item = _json_of(value)[0]
     waiting: list[_Field]
@@ -266,6 +269,7 @@ def secret_parts(value: str, *, declared: bool) -> list[str]:
                 text = _valid(item if isinstance(item, str) else str(item)).strip()
             except ValueError:
                 continue  # a number of thousands of digits; what it is written as has been read as a text
+            text = text.replace("\b", "\\b").replace("\f", "\\f")  # TOML reads ACME\billing so
             if (text, name, in_password, exact) in seen:
                 continue
             seen.add((text, name, in_password, exact))
@@ -314,14 +318,14 @@ def _fields(text: str, depth: int) -> list[_Field]:
     text = text.replace("\r\n", "\n")
     fields = _logins(text, depth)
     fields += [_field(block.group(1), textwrap.dedent(block.group(2)), depth) for block in _BLOCK_RE.finditer(text)]
-    fields += [_field(pair.group(1), html.unescape(pair.group(2)), depth, exact=True) for pair in _XML_PAIR_RE.finditer(text)]
+    fields += [_field(pair.group(1), _from_html(pair.group(2)), depth, exact=True) for pair in _XML_PAIR_RE.finditer(text)]
     match = _PAIR_RE.search(text)
     while match is not None:
         name, start = match.group(1), match.end()
         enclosed = [found for found in (pattern.match(text, start) for pattern in _ENCLOSED) if found is not None]
         for found in enclosed:
             inside, closing = found.group(1), text[found.end() - 1]
-            forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing), inside.replace("%%", "%"), html.unescape(inside)}
+            forms = {inside, _unescaped(inside), inside.replace(closing * 2, closing), inside.replace("%%", "%"), _from_html(inside)}
             fields += [_field(name, form, depth, exact=True) for form in forms]
         if text[start:start + 1] in ("{", "["):
             try:  # JSON says itself where it ends
@@ -347,13 +351,21 @@ def _fields(text: str, depth: int) -> list[_Field]:
                 fields += [_field(name, form, _DEEPEST_FIELD) for form in {line, line.rstrip("\"'")}]
         for reading in readings:
             plain = _unquoted(reading)
-            fields += [_field(name, form, depth) for form in {plain, plain.rstrip("\"')]}>/")}]
+            single = plain.replace("%%", "%")  # INI doubles it
+            fields += [_field(name, form, depth) for form in {plain, plain.rstrip("\"')]}>/"), single}]
     return fields
 
 
 def _end_of_word(text: str, start: int) -> int:
     match = _BARE_RE.match(text, start)
     return start if match is None else match.end()
+
+
+def _from_html(text: str) -> str:
+    try:
+        return html.unescape(text)
+    except ValueError:
+        return text  # a character number of thousands of digits
 
 
 def _unescaped(text: str) -> str:
@@ -368,7 +380,7 @@ def _unescaped(text: str) -> str:
     if "\b" not in read and "\f" not in read:
         return read
     # Not escapes at all, as in ACME\billing.
-    return re.sub(r"\\(.)", r"\1", _LINE_ESCAPE_RE.sub("\n", text), flags=re.DOTALL)
+    return re.sub(r"\\([^A-Za-z])", r"\1", _LINE_ESCAPE_RE.sub("\n", text), flags=re.DOTALL)
 
 
 def _random_pieces(text: str) -> Iterator[str]:
@@ -424,7 +436,7 @@ class _IniReader(configparser.RawConfigParser):
         return optionstr  # names keep their case
 
 
-def _ini_secrets(text: str) -> dict[str, dict[str, str]]:
+def _ini_secrets(text: str) -> dict[str, dict[str, list[str]]]:
     """What INI and .properties say under the names of passwords and secrets.
 
     Nothing else: any line with a colon would do for a setting, a date or an address too.
@@ -441,12 +453,21 @@ def _ini_secrets(text: str) -> dict[str, dict[str, str]]:
             pass  # raised after the last line; what could be read is there
         return {
             section: {
-                key: _unquoted(value) for key, value in reader.items(section)
+                key: _ini_readings(value) for key, value in reader.items(section)
                 if any(_PASSWORD_NAME_RE.search(name) or _SECRET_NAME_RE.search(name) for name in (section, key))
+                and " -" not in key  # a command, not a name
+                and not (value[:1] in ("{", "[") and _ABOUT_PASSWORDS_RE.search(key))
             }
             for section in reader.sections()
         }
     return {}
+
+
+def _ini_readings(value: str) -> list[str]:
+    """A value with and without what may be a comment, and with the "%" that INI doubles."""
+
+    forms = {value, _INI_COMMENT_RE.sub("", value)}
+    return sorted({_unquoted(form) for text in forms for form in (text, text.replace("%%", "%"))})
 
 
 def _unquoted(text: str) -> str:
@@ -497,12 +518,16 @@ def _containers(text: str) -> list[Any]:
 def _is_ordinary(text: str) -> bool:
     """Whether a value is plainly a name, a number, a date or an address rather than a key."""
 
+    for _ in range(_ESCAPE_LAYERS):
+        if "%" not in text or unquote(text) == text:
+            break
+        text = unquote(text)
     if _KEY_SHAPE_RE.fullmatch(text):
         return False
     if any(pattern.fullmatch(text) for pattern in (_NUMBER_RE, _DATE_RE, _ADDRESS_RE)):
         return True
-    if "%" in text and unquote(text) != text:
-        return _is_ordinary(unquote(text))
+    if _PLUS_WORDS_RE.fullmatch(text):
+        return all(_is_name(word) for word in text.split("+"))
     if _REFERENCE_RE.fullmatch(text):
         return all(_is_ordinary(piece) for piece in re.split("[/@]", text) if piece)
     address = _URL_RE.fullmatch(text)
@@ -657,7 +682,8 @@ def masked_answer(text: str, secrets: Sequence[str]) -> tuple[Any, Any]:
     given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
     known = {value.strip() for value in secrets}
     for value in secrets:
-        if value.strip() != value.strip(_CLOSING) and value.strip(_CLOSING) in known:
+        bare = _from_html(value).strip(_CLOSING)
+        if bare != value.strip() and bare in known:
             continue  # the same secret with the sign that closed it in the vault; it is cut out without that sign
         plain = plain_secrets([value])
         if not any(char in form for form in plain for char in ",:[]{}\""):

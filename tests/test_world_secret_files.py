@@ -5,7 +5,7 @@ import base64
 
 import pytest
 
-from turbo_memory_mcp.world.secret_guard import mask, secret_parts
+from turbo_memory_mcp.world.secret_guard import mask, masked_answer, secret_parts
 
 FILES: dict[str, tuple[str, str]] = {
     # name: (file text with the placeholder @@ where the password stands, harmless words of the file separated by spaces)
@@ -584,6 +584,14 @@ def _encoded(text: str, width: int = 0) -> str:
 
 
 REPORTED = [
+    ("[passwords]\nadmin = Summer2024 ; main db\n", "Summer2024"),
+    ('[passwords]\nadmin = "Summer2024" # main db\n', "Summer2024"),
+    ("\ufeff[passwords]\nadmin = Summer2024\n", "Summer2024"),
+    ("[database]\nuser = billing\npassword = Summer%%2024\nname = orders\n", "Summer%2024"),
+    ("[alembic]\nsqlalchemy.url = postgresql://billing:Summer%%262024@db.example.com/orders\n", "Summer&2024"),
+    ("[Service]\nEnvironment=DB_PASSWORD=Summer%%2024\n", "Summer%2024"),
+    ('DB_USER="ACME\\billing"\nDB_PASSWORD="ab\\fcd12"\n', "ab\\fcd12"),
+    ('{"validator_password": {"sensitive": true, "value": "Summer2024"}}', "Summer2024"),
     (f"kind: Secret\ndata:\n  tls.key: {_encoded(f'-----BEGIN PRIVATE KEY-----{chr(10)}{KEY_LINE}{chr(10)}-----END PRIVATE KEY-----')}\n", KEY_LINE),
     (f'{{"auths": {{"ghcr.io": {{"auth": "{_encoded("octocat:vR8tQz3LmX2pWn6KdY4s")}"}}}}}}', "vR8tQz3LmX2pWn6KdY4s"),
     ("data:\n  application.yml: |\n" + _encoded("spring:\n  datasource:\n    username: shop\n    password: Summer2024\n# " + "x " * 40, 76) + "\n", "Summer2024"),
@@ -632,6 +640,17 @@ def test_a_reported_leak_stays_closed(value: str, password: str, declared: bool)
 
 # Vault values of which harmless words were once hidden, and those words.
 HARMLESS = [
+    ('<add name="Default" connectionString="Data Source=SQL01\\SQLEXPRESS;User ID=billing;Password=Summer2024" />', "SQL01\\SQLEXPRESS"),
+    ('DB_SERVER="SQL01\\SQLEXPRESS"\nDB_USER="ACME\\billing"\nDB_PASSWORD="Summer2024"\n', "SQL01\\SQLEXPRESS ACME\\billing"),
+    ("Server=SQL02\\UAT2019;Password=Summer2024", "SQL02\\UAT2019"),
+    ("mssql+pyodbc://billing:Summer2024@db.example.com/orders?driver=ODBC+Driver+18+for+SQL+Server", "[ODBC Driver 18 for SQL Server]"),
+    ("postgresql://b:Summer2024@db.example.com/orders?application_name=order+service", "order service"),
+    ('DISCOUNT="50%% off"\n', "50% off"),
+    ("SECRETS_DIR=/run/secrets\nDB_USER=billing\nDB_PASSWORD=Summer2024\n", "/run/secrets/db_password"),
+    ("DB_PASSWORD_FILE=/run/db_password\n", "/run/db_password"),
+    ("secrets:\n  db_password:\n    file: ./secrets/db_password\n", "./secrets/db_password"),
+    ('PASSWORD_POLICY={"charset":"utf8mb4","mode":"strict"}\n', "utf8mb4 strict"),
+    ("DB_PASSWORD=Summer2024\nkubectl create secret generic ledger --namespace=production\n", "production"),
     ("secrets_dir: /run/secrets\n", "/run/secrets"),
     ("password_file: /etc/shadow\n", "/etc/shadow"),
     ('{"passwordFile": "/secrets/pw"}', "/secrets/pw"),
@@ -658,3 +677,15 @@ HARMLESS = [
 @pytest.mark.parametrize("declared", [True, False])
 def test_a_reported_harmless_value_stays_visible(value: str, beside: str, declared: bool) -> None:
     assert mask(beside, [value, *secret_parts(value, declared=declared)]) == beside
+
+
+@pytest.mark.parametrize("value", ["password=%" + "25" * 1200, 'password="&#' + "9" * 5000 + ';"'])
+def test_hostile_escapes_do_not_break_the_check(value: str) -> None:
+    assert secret_parts(value, declared=True)
+
+
+def test_a_password_in_entities_and_quotes_is_cut_out_of_an_answer() -> None:
+    value = '<add connectionString="Server=db.example.com;Password=&quot;Summer2024&quot;;Database=orders" />'
+    answer = '{"login": "Summer2024", "parts": ["db.example.com", "orders"]}'
+    shown = masked_answer(answer, [value, *secret_parts(value, declared=True)])[1]
+    assert shown == {"login": "***", "parts": ["db.example.com", "orders"]}
