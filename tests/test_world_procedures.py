@@ -1543,29 +1543,60 @@ def test_a_declared_json_secret_is_masked_even_when_its_password_is_a_word(shell
     assert "svc-reports:***@db.example.com:5432" in shell("test", "double")[1]["tests"][0]["detail"]
 
 
-def test_which_field_names_hold_a_secret() -> None:
-    def parts(**fields: Any) -> list[str]:
-        return secret_parts(json.dumps(fields), declared=True)
+def _parts(item: Any, *, declared: bool = True) -> list[str]:
+    return secret_parts(json.dumps(item), declared=declared)
 
-    value = "abcd-1234-value"
-    for name in ("key", "apiKey", "apikey", "API_KEY", "client_secret", "clientsecret", "accessToken", "passwd", "DB_PASSWORD", "tokens", "auth"):
-        assert parts(**{name: value}) == [value], name
-    for name in ("authDomain", "author", "authority", "public_key", "token_endpoint", "keyboard", "token_uri", "private_key_id",
-                 "monkey", "max_tokens", "expires_in", "projectId", "auth_db", "session_table", "token_type"):
-        assert parts(**{name: value}) == [], name
-    assert parts(tokens={"prod": value, "url": "https://x.example"}) == [value]
-    record = {"username": "svc-reports", "email": "robot-77@studio.example", "host": "db.example.com", "password": "sunshine"}
-    for holder in ("credentials", "auth", "secret"):
-        assert parts(**{holder: record}) == ["sunshine"], holder
-    assert parts(passwords={"server": "sunshine", "mail": "moonlight"}) and len(parts(passwords={"server": "sunshine", "mail": "moonlight"})) == 2
-    assert parts(credentials={"database": "orders", "region": "eu-west", "pass": "kTqv"}) == ["kTqv"]
-    assert parts(auth={"user": {"value": value}}, token_endpoint_auth_method="client_secret_basic", key_size=2048) == [value]
-    for holder in ("tokens", "credentials", "auth"):
-        assert parts(**{holder: {"mail": "kTqvRzmWpLsX"}}) == ["kTqvRzmWpLsX"], holder
-    assert parts(credentials={"host": "db-7.example.com", "username": "robot-77@studio.example"}, authorization=value) == [value]
-    assert parts(authSource="admin", session_timeout=3600, auth="basic", keyVersion=1234567) == []
-    assert parts(api_key="kTqvRzmWpLsX", pin_pass=4821) == ["4821", "kTqvRzmWpLsX"]
-    assert secret_parts('{"password": "sunshine"}', declared=False) == []
+
+# Names and holders that earlier versions took for harmless: no name may open a field that holds a key.
+FIELD_NAMES = (
+    "mail", "user", "server", "host", "value", "database", "project", "account", "tenant", "key_id", "token_type", "password_prod",
+    "password1", "SecretString", "access_key", "password_db", "api_key_account", "PGPASSWORD", "consumersecret", "session_id", "ключ",
+)
+KEY_LIKE = (
+    "Qx7-mnoP88Lp-z3Vt", "Qx7@mno-88Lp", "P@ssw0rd!x", "kTqvRzmWpLsX", "9f86d081884c7d659a2feaa0", "sk_test_a8Kq2ZpL0x",
+    "AKIAMADEUP7Q2XK9", "SG.a8Kq2.Zp-L0x", "3f2b8c1e-77aa-4c0d-9b1f-0a1b2c3d4e5f",
+)
+ORDINARY = (
+    "deploy42", "orders_v2", "studio-prod-4417", "fluid-axis-428913-k3", "us-gov-west-1", "read-only-db-a", "2026-12-31",
+    "2026-12-01T10:20:30Z", "2026-12-01 10:20:30.123+02:00", "192.168.100.12", "10.0.0.5:5432", "fe80::1", "db.internal.example.com:5432",
+    "robot-77@studio.example", "https://oauth2.googleapis.com/token", "service_account", "SCRAM-SHA-256", "TLSv1.2", "m5.2xlarge",
+    "utf8mb4_unicode_ci", "PostgreSQL", "arn:aws:rds:eu-west-1:123456789012:db:orders", "/etc/ssl/certs/ca.pem", "Головний сервер",
+    "-1001234567890", "3600", "0.75", "readWrite", "postgres:16-alpine",
+)
+
+
+@pytest.mark.parametrize("value", KEY_LIKE)
+def test_a_key_is_a_secret_under_any_name(value: str) -> None:
+    for name in FIELD_NAMES:
+        for item in ({name: value}, {"api_keys": {name: value}}, {"auth": {"user": {name: [value]}}}, [{name: {"value": value}}]):
+            assert _parts(item) == _parts(item, declared=False) == [value], item
+
+
+@pytest.mark.parametrize("value", ORDINARY)
+def test_an_ordinary_value_stays_usable(value: str) -> None:
+    for name in ("host", "username", "note"):
+        for item in ({name: value}, {"credentials": {name: value}}, {"tokens": [{name: value}]}, {"auth": {name: value}}):
+            assert _parts(item) == _parts(item, declared=False) == [], item
+
+
+def test_a_name_adds_secrecy_to_an_ordinary_value() -> None:
+    for name in ("password", "PGPASSWORD", "password_db", "dbpassword", "db_pass", "client_secret", "пароль", "token", "apiKey"):
+        for value in ("hunter42", "sunshine", 482913):
+            assert _parts({name: value}) == [str(value)], name
+    assert _parts({"passwords": {"db": "hunter42", "changed": "2026-12-31"}}) == ["hunter42"]
+    for name in ("keyboard", "monkey", "max_tokens", "compass_heading", "token_type"):
+        assert _parts({name: "sunshine"}) == [], name
+    # What nobody declared must also not be a mere word: it would be found in ordinary sentences.
+    assert _parts({"password": "sunshine", "pin_secret": 482913}, declared=False) == []
+    assert _parts({"password": "hunter42", "db_pass": 4829130577}, declared=False) == ["4829130577", "hunter42"]
+    assert _parts({"password_url": "https://x.example/reset"}) == []
+
+
+def test_a_region_in_the_vault_does_not_block_texts_about_it(shell: Shell) -> None:
+    shell.world("set_secret", name="REGION", value="us-gov-west-1")
+    shell.world("set_secret", name="API", value=json.dumps({"tokens": [{"name": "ci", "token": KEY_LIKE[0], "expires_at": "2026-12-31"}]}))
+    assert shell.world("start_task", goal="move us-gov-west-1 until 2026-12-31")["status"] == "ok"
+    assert shell.world("start_task", goal=f"use {KEY_LIKE[0]}")["code"] == "secret_in_payload"
 
 
 @pytest.mark.parametrize("written", [
@@ -1603,12 +1634,18 @@ def test_a_value_that_became_a_secret_later_does_not_fail_the_test(shell: Shell)
     assert code_ == 1 and report["tests"][0]["detail"] == 'expected {"from": "***", "n": 1}, got {"from": "***", "n": 2}'
 
 
-def test_a_mask_in_an_expected_answer_excuses_only_itself(shell: Shell) -> None:
-    schema = {"type": "object", "properties": {"chat": {"type": "integer"}, "n": {"type": "integer"}}}
-    refused = shell.save(output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": {"chat": "***", "n": "text"}}])
-    assert refused["code"] == "invalid_schema"
+def test_a_masked_expected_answer_is_checked_when_it_runs(shell: Shell) -> None:
+    """What the mask stands for may have any type, so only the real answer can be held against the schema."""
     assert shell.save(tests=[{"input": {"n": "***"}, "expected_output": {"result": 1}}])["code"] == "invalid_schema"
-    assert shell.save(output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": {"chat": "***", "n": 1}}])["status"] == "ok"
+    shell.world("set_secret", name="CHAT", value="-1009876543210")
+    schema = {"properties": {"chat": {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "head": {"minLength": 12}}}
+    code = "import json, os\nprint(json.dumps({'chat': int(os.environ['CHAT']), 'head': 'Bearer ' + os.environ['CHAT']}))\n"
+    expected = {"chat": "***", "head": "Bearer ***"}
+    assert shell.save(code=code, secrets=["CHAT"], output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": expected}])["status"] == "ok"
+    assert shell("test", "double")[0] == 0
+    schema["properties"]["chat"] = {"type": "string"}
+    shell.save(expected_version=1, code=code, secrets=["CHAT"], output_schema=schema, tests=[{"input": {"n": 1}, "expected_output": expected}])
+    assert "output_schema" in shell("test", "double")[1]["tests"][0]["detail"]
 
 
 def test_a_schema_that_names_a_later_secret_does_not_show_it(shell: Shell) -> None:

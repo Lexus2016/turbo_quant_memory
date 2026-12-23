@@ -275,19 +275,15 @@ def _references(node: Any) -> Iterator[Any]:
             yield from _references(item)
 
 
-def schema_error(schema: Mapping[str, Any], value: Any, *, ignored: Any = None) -> str | None:
-    """Why ``value`` does not fit ``schema``, or None. Never fetches a schema from anywhere.
-
-    Parts that equal ``ignored`` stand for something unknown and fit everywhere.
-    """
+def schema_error(schema: Mapping[str, Any], value: Any) -> str | None:
+    """Why ``value`` does not fit ``schema``, or None. Never fetches a schema from anywhere."""
 
     from jsonschema import Draft202012Validator
     from referencing import Registry
     from referencing.exceptions import Unresolvable
 
     try:
-        errors = Draft202012Validator(dict(schema), registry=Registry()).iter_errors(value)
-        error = next((item for item in errors if ignored is None or item.instance != ignored), None)
+        error = next(iter(Draft202012Validator(dict(schema), registry=Registry()).iter_errors(value)), None)
     except Unresolvable as exc:
         return f"the schema refers to {exc.ref!r}, which it does not define"
     except RecursionError:
