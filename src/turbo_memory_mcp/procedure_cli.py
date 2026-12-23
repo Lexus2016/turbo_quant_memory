@@ -220,11 +220,16 @@ def _check_startable(procedure: Mapping[str, Any]) -> None:
         )
 
 
-def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str, str, Any, Any]:
-    """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
+def _attempt(
+    world: Any, procedure: Mapping[str, Any], given: Any, *, case: Mapping[str, Any] | None = None
+) -> tuple[str, str, Any, Any]:
+    """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started.
+
+    ``case`` is the test that this execution belongs to. The output that is returned is masked.
+    """
 
     from .world import runner
-    from .world.secret_guard import masked_answer, vault_values
+    from .world.secret_guard import masked_answer, secret_parts, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -233,7 +238,9 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     problem = _unmet(content["preconditions"], given=given)
     if problem is not None:
         raise Refused(f"a precondition does not hold: {problem}")
-    secrets, known = _secrets(world, content["secrets"]), list(vault_values(world).values())
+    secrets = _secrets(world, content["secrets"])
+    known = [part for value in secrets.values() for part in secret_parts(value, declared=True)]
+    known.extend(part for parts in vault_values(world).values() for part in parts)
     outcome = runner.execute(
         procedure["code"], content["code_sha256"], given, timeout_s=content.get("timeout_s", DEFAULT_TIMEOUT_S),
         secrets=secrets, also_masked=known,
@@ -260,7 +267,17 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     problem = _unmet(content["postconditions"], given=given, produced=decoded)
     if problem is not None:
         return RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
+    if case is not None:
+        expected = case["expected_output"]
+        # A test may name the real answer, saved before its value became a secret, or the masked one.
+        if not _same_json(decoded, expected) and not _same_json(output, expected):
+            shown = masked_answer(json.dumps(expected), values)[1]
+            return RUN_FAILED, f"expected {_short_json(shown)}, got {_short_json(output)}", output, outcome
     return RUN_OK, "", output, outcome
+
+
+def _short_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)[:600]
 
 
 def _record(procedure: Mapping[str, Any], *, is_test: bool, result: str, detail: str, outcome: Any) -> dict[str, Any]:
@@ -324,13 +341,7 @@ def _run_tests(world: Any, procedure: Mapping[str, Any]) -> dict[str, Any]:
     rows = []
     worst, reason, last = RUN_OK, "", None
     for case in json.loads(procedure["tests"]):
-        result, detail, output, last = _attempt(world, procedure, case["input"])
-        if result == RUN_OK and not _same_json(output, case["expected_output"]):
-            result = RUN_FAILED
-            detail = (
-                f"expected {json.dumps(case['expected_output'], ensure_ascii=False)[:600]}, "
-                f"got {json.dumps(output, ensure_ascii=False)[:600]}"
-            )
+        result, detail, _, last = _attempt(world, procedure, case["input"], case=case)
         row = {"test": case["name"], "result": result, "duration_ms": last.duration_ms}
         if detail:
             row["detail"] = detail

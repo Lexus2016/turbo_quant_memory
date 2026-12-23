@@ -18,6 +18,7 @@ from turbo_memory_mcp import mcp_world, procedure_cli
 from turbo_memory_mcp.cli import main
 from turbo_memory_mcp.world import procedures, runner
 from turbo_memory_mcp.world.schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES, estimate_tokens
+from turbo_memory_mcp.world.secret_guard import masked_answer, secret_parts
 from turbo_memory_mcp.world.store import sha256_hex
 
 DOUBLE = "import json, sys\nvalue = json.load(sys.stdin)\nprint(json.dumps({'result': value['n'] * 2}))\n"
@@ -1501,6 +1502,107 @@ def test_a_secret_that_is_not_a_plain_text_is_masked_too(
         assert not any(part in text for part in parts), text[:600]
 
 
+NESTED = [
+    ({"api_keys": {"search": "gx7-made-up-Kq20vLm93Zt", "mail": "ab1-other-key-77x"}, "region": "eu"}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"tokens": {"prod": "gx7-made-up-Kq20vLm93Zt"}}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"apiKeys": ["first-key-0001", "gx7-made-up-Kq20vLm93Zt"]}, "gx7-made-up-Kq20vLm93Zt"),
+    ({"password": 4829130577}, "4829130577"),
+    ([{"service": {"clientSecret": "gx7-made-up-Kq20vLm93Zt"}}], "gx7-made-up-Kq20vLm93Zt"),
+]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize(("secret", "part"), NESTED)
+def test_a_key_at_any_depth_of_a_json_secret_is_a_secret(
+    shell: Shell, capsys: pytest.CaptureFixture[str], declared: bool, secret: Any, part: str
+) -> None:
+    shell.world("set_secret", name="CONFIG", value=json.dumps(secret))
+    Path("part.txt").write_text(part, encoding="utf-8")
+    shell.save(code="import json, sys\npart = open('part.txt').read()\nprint('url?k=' + part, file=sys.stderr)\n"
+                    "print(json.dumps({'url': 'https://x.example/?k=' + part}))\n",
+               output_schema={}, secrets=["CONFIG"] if declared else [], tests=[{"input": {"n": 1}, "expected_output": 1}])
+    capsys.readouterr()
+    main(["procedure", "test", "double"])
+    texts = [capsys.readouterr().out, *(path.read_text(encoding="utf-8") for path in shell.world.store.root.rglob("*") if path.is_file())]
+    assert "https://x.example/?k=***" in texts[0] and not any(part in text for text in texts)
+    assert shell.world("start_task", goal=f"use {part}")["code"] == "secret_in_payload"
+
+
+@pytest.mark.parametrize("password", ["kTqvRzmWpLsX", "sunshine", "482913"])
+def test_a_declared_json_secret_is_masked_even_when_its_password_is_a_word(shell: Shell, password: str) -> None:
+    shell.world("set_secret", name="DB", value=json.dumps({"host": "db.example.com", "port": 5432, "username": "svc-reports", "password": password}))
+    shell.save(code="import json, os\nc = json.loads(os.environ['DB'])\n"
+                    "print(json.dumps('{username}:{password}@{host}:{port}'.format(**c)))\n",
+               output_schema={}, secrets=["DB"], tests=[{"input": {"n": 1}, "expected_output": 1}])
+    assert "svc-reports:***@db.example.com:5432" in shell("test", "double")[1]["tests"][0]["detail"]
+
+
+def test_which_field_names_hold_a_secret() -> None:
+    def parts(**fields: Any) -> list[str]:
+        return secret_parts(json.dumps(fields), declared=True)
+
+    value = "abcd-1234-value"
+    for name in ("key", "apiKey", "apikey", "API_KEY", "client_secret", "clientsecret", "accessToken", "passwd", "DB_PASSWORD", "tokens", "auth"):
+        assert parts(**{name: value}) == [value], name
+    for name in ("authDomain", "author", "authority", "public_key", "token_endpoint", "keyboard", "token_uri", "private_key_id",
+                 "monkey", "max_tokens", "expires_in", "projectId"):
+        assert parts(**{name: value}) == [], name
+    assert parts(tokens={"prod": value, "url": "https://x.example"}) == [value]
+    assert secret_parts('{"password": "sunshine"}', declared=False) == []
+
+
+@pytest.mark.parametrize("written", [
+    "repr(v)", "json.dumps(v, sort_keys=True)", "json.dumps(v, indent=2)", "json.dumps(v, indent=4)", "json.dumps(v, separators=(',', ':'))",
+])
+def test_a_json_secret_without_named_parts_is_found_in_every_layout(written: str) -> None:
+    secret = '{"site": "alpha-7731",   "door": "bravo-9902"}'
+    text = eval(written, {"json": json, "v": json.loads(secret)})
+    assert runner.mask(f"got {text} here", [secret]) == "got *** here"
+
+
+def test_an_answer_that_holds_a_key_file_keeps_the_rest() -> None:
+    key = {"private_key": "MIIEvQ-made-up-0123456789", "token": "gx7-made-up-Kq20vLm93Zt", "type": "account"}
+    values = [json.dumps(key), *secret_parts(json.dumps(key), declared=False)]
+    for indent in (None, 2, 3):
+        assert masked_answer(json.dumps({"cfg": key, "result": [1, 2]}, indent=indent), values)[1] == {"cfg": "***", "result": [1, 2]}
+    # Stars that the program printed itself are no trace of a secret.
+    for text in ('["***", "gx7-made-up-Kq20vLm93Zt"]', '{"a": "***", "a": "***", "b": "gx7-made-up-Kq20vLm93Zt"}'):
+        assert masked_answer(text, values)[1] != "***"
+    # Nor do they hide that another secret reaches over two values.
+    assert masked_answer('["***", "user-1","pass-2"]', ['"user-1","pass-2"'])[1] == "***"
+
+
+def test_a_value_that_became_a_secret_later_does_not_fail_the_test(shell: Shell) -> None:
+    code = "print('{\"from\": \"robot@studio-77.example\", \"n\": 1}')\n"
+    shell.save(code=code, output_schema={}, tests=[{"input": {"n": 1}, "expected_output": {"from": "robot@studio-77.example", "n": 1}}])
+    assert shell("test", "double")[0] == 0
+    shell.world("set_secret", name="SMTP_USER", value="robot@studio-77.example")
+    assert shell("test", "double")[0] == 0 and shell.status() == "verified"
+    shell.world("delete_secret", name="SMTP_USER")
+    shell.save(expected_version=1, code=code.replace('1}', '2}'), output_schema={},
+               tests=[{"input": {"n": 1}, "expected_output": {"from": "robot@studio-77.example", "n": 1}}])
+    shell.world("set_secret", name="SMTP_USER", value="robot@studio-77.example")
+    code_, report = shell("test", "double")
+    assert code_ == 1 and report["tests"][0]["detail"] == 'expected {"from": "***", "n": 1}, got {"from": "***", "n": 2}'
+
+
+def test_a_secret_number_can_be_expected_as_a_mask(shell: Shell) -> None:
+    shell.world("set_secret", name="CHAT", value="-1009876543210")
+    saved = shell.save(code="import json, os\nprint(json.dumps({'chat': int(os.environ['CHAT'])}))\n", secrets=["CHAT"],
+                       output_schema={"type": "object", "properties": {"chat": {"type": "integer"}}},
+                       tests=[{"input": {"n": 1}, "expected_output": {"chat": "***"}}])
+    assert saved["status"] == "ok" and shell("test", "double")[0] == 0
+
+
+def test_a_postcondition_sees_the_real_answer(shell: Shell) -> None:
+    shell.world("set_secret", name="FOLDER", value="made-file-7x9.txt")
+    shell.save(code="import json, sys\nn = json.load(sys.stdin).get('path', 'plain.txt')\nopen(n, 'w').close()\nprint(json.dumps({'path': n}))\n",
+               output_schema={}, effects="local", postconditions=[{"output_file": "path"}],
+               tests=[{"input": {"n": 1}, "expected_output": {"path": "plain.txt"}}])
+    code, answer = shell("run", "double", "--input", '{"n": 1, "path": "made-file-7x9.txt"}')
+    assert code == 0 and answer["output"] == {"path": "***"}
+
+
 def test_masking_does_not_count_against_a_procedure(shell: Shell) -> None:
     shell.world("set_secret", name="CHAT", value="-1009876543210")
     Path("chat.txt").write_text("-1009876543210", encoding="utf-8")
@@ -1535,8 +1637,9 @@ def test_only_the_secret_fields_of_a_key_file_are_secrets(shell: Shell) -> None:
 
 
 def test_a_long_run_of_backslashes_in_a_payload_is_checked_quickly(shell: Shell) -> None:
+    shell.world("start_task", goal="work")
     began = time.process_time()
-    shell.world("start_task", goal="\\" * 64_000)
+    shell.world("record_observation", expected="x", actual="\\" * 64_000)
     assert time.process_time() - began < 3
 
 

@@ -42,7 +42,7 @@ from .schema import (
     text_field,
     validate_content,
 )
-from .secret_guard import ensure_no_secrets
+from .secret_guard import MASK, ensure_no_secrets
 from .store import WorldStore, canonical_json, enqueue, sha256_hex, stamp
 
 _MANIFEST_EXTRAS = ("key", "evidence", "expected_version")
@@ -182,7 +182,8 @@ def _check_cases_fit(content: Mapping[str, Any], cases: Sequence[Mapping[str, An
     for case in cases:
         for part, schema in (("input", "input_schema"), ("expected_output", "output_schema")):
             problem = schema_error(content[schema], case[part])
-            if problem is not None:
+            # An answer that holds a secret can only be named masked, whatever type it really has.
+            if problem is not None and not (part == "expected_output" and MASK in json.dumps(case[part])):
                 raise invalid(f"{case['name']}: {part} does not fit {schema}: {problem}")
 
 

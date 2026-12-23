@@ -24,8 +24,17 @@ _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 _ESCAPE_LAYERS = 6
 _SAME_CHARS = str.maketrans("\a\b\f\n\r\t\v ", "abfnrtv+")
 _LINE_ESCAPE_RE = re.compile(r"\\[nrt]")
-# Names of the fields of a JSON secret that hold the secret itself; an address such as token_uri does not.
-_SECRET_NAME_RE = re.compile(r"(?i)(?:key|token|secret|pass|pwd|credential|auth|private|cookie|session)(?!.*ur[il]$)")
+# A field of a JSON secret is a secret itself when its name has one of these words: apiKey, client_secret, tokens.
+_NAME_WORDS_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
+_SECRET_WORDS = frozenset(
+    ["key", "token", "secret", "password", "passwd", "passphrase", "pass", "pwd", "credential", "auth", "private", "cookie", "session"]
+)
+_JOINED_NAME_RE = re.compile(r"(?:api|access|auth|secret|private|client|refresh|bearer|signing|encryption|master)(?:key|token|secret)")
+# ... unless the name says that it is about something else: token_uri, private_key_id, authDomain, max_tokens.
+_PUBLIC_ENDS = frozenset(
+    ["id", "url", "uri", "name", "user", "username", "email", "mail", "type", "host", "port", "domain", "endpoint", "server", "address", "region", "algorithm", "scope", "expiry", "expires", "in", "at", "count", "limit", "path", "file"]
+)
+_PUBLIC_STARTS = frozenset({"public", "max", "min", "num"})
 _HEX = "[0-9a-fA-F]"
 _ANY_ESCAPE_RE = re.compile(
     rf"\\+u([dD][89abAB]{_HEX}{{2}})\\+u([dD][c-fC-F]{_HEX}{{2}})"
@@ -108,21 +117,34 @@ def _layouts(value: str) -> list[str]:
     return [text[1:-1].strip() if piece else text for text in texts]
 
 
-def _named_parts(value: str) -> list[str]:
-    """The passwords, keys and tokens inside a JSON secret. Each is a secret of its own; the rest is not."""
+def secret_parts(value: str, *, declared: bool) -> list[str]:
+    """The passwords, keys and tokens inside a JSON secret, at any depth. Each is a secret of its own; the rest is not.
 
-    parts, waiting = [], [_json_of(value)[0]]
+    A part of a secret that nobody declared must not look like an ordinary word, just like a whole value.
+    """
+
+    parts: list[str] = []
+    waiting: list[tuple[Any, bool]] = [(_json_of(value)[0], False)]
     while waiting:
-        item = waiting.pop()
-        if isinstance(item, list):
-            waiting.extend(item)
-        elif isinstance(item, dict):
-            waiting.extend(item.values())
-            parts += [
-                part for name, part in item.items()
-                if isinstance(part, str) and _SECRET_NAME_RE.search(name) and len(part.strip()) >= _least_length(part.strip())
-            ]
+        item, named = waiting.pop()
+        if isinstance(item, dict):
+            waiting.extend((part, _names_a_secret(name, inside=named)) for name, part in item.items())
+        elif isinstance(item, list):
+            waiting.extend((part, named) for part in item)
+        elif named and isinstance(item, (str, int, float)) and not isinstance(item, bool):
+            text = (item if isinstance(item, str) else json.dumps(item)).strip()
+            if len(text) >= (_MIN_FORM_CHARS if declared else _least_length(text)):
+                parts.append(text)
     return parts
+
+
+def _names_a_secret(name: str, *, inside: bool) -> bool:
+    words = [word.lower() for word in _NAME_WORDS_RE.findall(name)]
+    if words and (words[-1] in _PUBLIC_ENDS or words[0] in _PUBLIC_STARTS):
+        return False
+    return inside or any(
+        word.removesuffix("s") in _SECRET_WORDS or word in _SECRET_WORDS or _JOINED_NAME_RE.match(word) for word in words
+    )
 
 
 def secret_forms(value: str) -> set[str]:
@@ -201,11 +223,9 @@ def plain_secrets(secrets: Iterable[str]) -> list[str]:
     """What to look for in a ``plain_view``, longest first."""
 
     views: set[str] = set()
-    for value in secrets:
-        if value.strip():
-            texts = [text.strip() for text in (value, *_named_parts(value))]
-            views.update(plain_view(text)[0] for text in (*texts, *_layouts(value)))
-            views.update(form for text in texts for form in _encoded(text))
+    for value in {value.strip() for value in secrets} - {""}:
+        views.update(plain_view(text)[0] for text in (value, *_layouts(value)))
+        views.update(_encoded(value))
     return sorted((view for view in views if len(view) >= _MIN_FORM_CHARS), key=len, reverse=True)
 
 
@@ -220,10 +240,17 @@ def mask_json(value: Any, secrets: Iterable[str]) -> Any:
 
     values = list(secrets)
     parsed = [item for item, piece in map(_json_of, values) if not piece and item is not None and not isinstance(item, bool)]
-    return _mask_node(value, *_wanted(values), parsed)
+    # An answer has many small texts, so look first at all of them together for the few forms that occur.
+    whole = "\0".join(_strings(value))
+    return _mask_node(value, *_present(whole, *_wanted(values)), parsed)
 
 
-def masked_answer(text: str, secrets: Iterable[str]) -> tuple[Any, Any]:
+def _present(text: str, forms: Sequence[str], plain: Sequence[str]) -> tuple[list[str], list[str]]:
+    view = plain_view(text)[0]
+    return [form for form in forms if form in text], [form for form in plain if form in view]
+
+
+def masked_answer(text: str, secrets: Sequence[str]) -> tuple[Any, Any]:
     """Decode a program's answer; returns it as it is and masked.
 
     A secret that shows in ``text`` more often than in single values of the
@@ -231,15 +258,17 @@ def masked_answer(text: str, secrets: Iterable[str]) -> tuple[Any, Any]:
     is masked then.
     """
 
-    values = list(secrets)
     decoded = json.loads(text)
-    masked = mask_json(decoded, values)
-    if mask(text, values) != text:
-        given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
-        for value in values:
-            if mask(text, [value]).count(MASK) - given > json.dumps(mask_json(decoded, [value])).count(MASK) - plainly:
-                return decoded, MASK
-    return decoded, masked
+    view = plain_view(text)[0]
+    found = [
+        value for value in secrets
+        if any(form in text for form in secret_forms(value)) or any(form in view for form in plain_secrets([value]))
+    ]
+    given, plainly = text.count(MASK), json.dumps(decoded).count(MASK)
+    for value in found:
+        if mask(text, [value]).count(MASK) - given > json.dumps(mask_json(decoded, [value])).count(MASK) - plainly:
+            return decoded, MASK
+    return decoded, mask_json(decoded, secrets)
 
 
 def _wanted(secrets: Iterable[str]) -> tuple[list[str], list[str]]:
@@ -308,8 +337,10 @@ def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
     view = plain_view(whole)[0]
     if any(_CREDENTIAL_RE.search(text) for text in (whole, view, _LINE_ESCAPE_RE.sub(" ", whole))):
         raise _refusal("a credential")
-    for name, value in vault_values(world).items():
-        if any(form in whole for form in secret_forms(value)) or any(form in view for form in plain_secrets([value])):
+    for name, values in vault_values(world).items():
+        if any(form in whole for value in values for form in secret_forms(value)) or any(
+            form in view for form in plain_secrets(values)
+        ):
             raise _refusal(f"the value of the secret {name!r}")
 
 
@@ -320,8 +351,8 @@ def _refusal(what: str) -> WorldError:
     )
 
 
-def vault_values(world: WorldStore) -> dict[str, str]:
-    """The vault values that cannot be mistaken for ordinary words. Read for one use and not kept."""
+def vault_values(world: WorldStore) -> dict[str, list[str]]:
+    """The vault values, with their secret parts, that cannot be mistaken for ordinary words. Read for one use only."""
 
     from ..secrets import SecretsStore
 
@@ -333,8 +364,8 @@ def vault_values(world: WorldStore) -> dict[str, str]:
         # every write until the key is back would stop all learning.
         return {}
     return {
-        name: value for name, value in values.items()
-        if len(value.strip()) >= _least_length(value.strip())
+        name: [*([value] if len(value.strip()) >= _least_length(value.strip()) else []), *secret_parts(value, declared=False)]
+        for name, value in values.items()
     }
 
 
@@ -346,4 +377,4 @@ def _least_length(value: str) -> int:
     return _MIN_VAULT_CHARS
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "masked_answer", "plain_secrets", "plain_view", "secret_forms", "vault_values"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "masked_answer", "plain_secrets", "plain_view", "secret_forms", "secret_parts", "vault_values"]

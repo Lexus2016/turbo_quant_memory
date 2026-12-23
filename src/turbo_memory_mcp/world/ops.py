@@ -326,36 +326,28 @@ class Batch:
         start, earlier = given.get("effective_from"), given.get("earlier")
         if start == "":
             return
-        periods = merged.get("earlier", [])
-        named = {merged.get("effective_from"), *(item["until"] for item in periods)}
-        since = periods[-1].get("since", "") if periods else ""
-        named.add(since)
-        limits = set()  # first days on which the merged rules are known
+        known = _known_from(merged)
+        named = {merged.get("effective_from"), known, *(item["until"] for item in merged.get("earlier", []))}
+        firsts = []
         for element_id in element_ids:
-            content = self.content_of(element_id)
-            limits.add(content["earlier"][-1].get("since") if content.get("earlier") else content.get("effective_from"))
-        if since and any(limits) and since not in limits:
-            raise invalid(
-                f"since={since} is not the first day of any merged rule",
-                f"Use one of {', '.join(sorted(day for day in limits if day))}, or effective_from='' to drop all dates.",
-            )
-        for element_id in element_ids:
-            content = self.content_of(element_id)
-            dates = {content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))}
+            content, key = self.content_of(element_id), self.elements[element_id]["key"]
+            firsts.append(_known_from(content))
+            dates = {content.get("effective_from"), firsts[-1], *(item["until"] for item in content.get("earlier", []))}
             missing = sorted(day for day in dates if day and (start is None or earlier is None or day not in named))
-            unknown = content["earlier"][-1].get("since") if content.get("earlier") else None
-            if not missing and unknown and since < unknown and unknown not in named:
-                raise invalid(
-                    f"what {self.elements[element_id]['key']} said before {unknown} is not known, and the merged text claims to know",
-                    f"Put since='{unknown}' into the last item of content.earlier, or split the text there: an item with "
-                    f"until='{unknown}' that says only what the other rules said. effective_from='' drops all dates.",
-                )
             if missing:
                 raise invalid(
-                    f"{self.elements[element_id]['key']} changed on {', '.join(missing)}, and the merged text does not say how",
+                    f"{key} changed or became known on {', '.join(missing)}, and the merged text does not say how",
                     "Put effective_from and earlier=[{until, then, when?, exceptions?, acceptance?, since?}] with these dates "
-                    "into content, newest first, or effective_from='' to drop all dates.",
+                    "into content, newest first; an item says only what the rules known at that time said. "
+                    "effective_from='' drops all dates.",
                 )
+        first = min(firsts)  # '' when one of the rules has no first day, so that all times are known
+        if known != first:
+            raise invalid(
+                f"the merged rules are known {f'since {first}' if first else 'for all times'}, the merged text says otherwise",
+                (f"Put since='{first}' into the last item of content.earlier" if first else "Leave since out and say in the last "
+                 "item of content.earlier what held first") + ", or effective_from='' to drop all dates.",
+            )
 
     def _judge(self, name: str, op: Mapping[str, Any], evidence: list[str], trusted: bool, reason: str) -> str:
         element_id, entry = self._active(op)
@@ -443,6 +435,13 @@ def _earlier_after(current: Mapping[str, Any], content: Mapping[str, Any]) -> li
         if first_day < until:  # otherwise the moved date leaves no day of this period
             kept.append({**item, "until": until})
     return kept
+
+
+def _known_from(content: Mapping[str, Any]) -> str:
+    """The first day a rule says anything about; empty when it speaks for all times."""
+
+    earlier = content.get("earlier")
+    return str((earlier[-1].get("since") if earlier else content.get("effective_from")) or "")
 
 
 def ensure_key_is_free(batch: Batch, kind: str, key: str) -> None:

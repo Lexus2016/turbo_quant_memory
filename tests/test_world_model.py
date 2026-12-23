@@ -487,7 +487,7 @@ def test_a_merge_keeps_since_and_accepts_any_way_to_write_a_date(world: World) -
                      ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
 
     refused = merge()
-    assert refused["code"] == "invalid_schema" and "2020-01-01" in refused["conflicts"][0]["hint"]
+    assert refused["code"] == "invalid_schema" and "2020-01-01" in refused["conflicts"][0]["message"]
     assert merge(since="2020-01-01")["status"] == "ok"
 
 
@@ -517,13 +517,19 @@ def test_a_merge_accepts_what_is_known_about_older_times(world: World) -> None:
                      ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
 
     refused = merge({"until": "2026-10-01", "then": "A and B2"})  # would claim to know A between 2018 and 2020
-    assert refused["code"] == "invalid_schema" and "until='2020-01-01'" in refused["conflicts"][0]["hint"]
+    assert refused["code"] == "invalid_schema" and "2020-01-01" in refused["conflicts"][0]["message"]
     assert merge({"until": "2026-10-01", "then": "A and B2"}, {"until": "2020-01-01", "then": "B2"})["status"] == "ok"
 
     create("e", effective_from="2018-06-01")
     create("f", effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "then": "F"}])
-    for since, status in (("2025-01-01", "error"), ("2018-06-01", "ok")):
-        content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "since": since, "then": "E and F"}]}
+    both = {"until": "2026-10-01", "then": "E and F"}
+    for earlier, status in (
+        ([{**both, "since": "2025-01-01"}], "error"),
+        ([{**both, "since": "2018-06-01"}], "error"),  # what F said before 2018 would be lost
+        ([both], "error"),  # would claim to know E before 2018
+        ([both, {"until": "2018-06-01", "then": "F"}], "ok"),
+    ):
+        content = {**RULE, "effective_from": "2026-10-01", "earlier": earlier}
         answer = world("update_world_model", episode_ids=[world.reviewed("one")],
                        ops=[{"op": "merge", "kind": "rule", "key": "g", "sources": ["e", "f"], "content": content}])
         assert answer["status"] == status
@@ -533,13 +539,28 @@ def test_a_merge_accepts_what_is_known_about_older_times(world: World) -> None:
     content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "since": "2025-01-01", "then": "H"}]}
     answer = world("update_world_model", episode_ids=[world.reviewed("one")],
                    ops=[{"op": "merge", "kind": "rule", "key": "j", "sources": ["h", "i"], "content": content}])
-    assert "2020-01-01" in answer["conflicts"][0]["hint"]  # five known years would be lost
+    assert "2020-01-01" in answer["conflicts"][0]["message"]  # five known years would be lost
 
     create("c", effective_from="2026-11-01")
     answer = world("update_world_model", episode_ids=[world.reviewed("two")],
                    ops=[{"op": "merge", "kind": "rule", "key": "d", "sources": ["c"],
                          "content": {**RULE, "effective_from": "20261101", "earlier": []}}])
     assert answer["status"] == "ok"
+
+
+def test_a_merge_keeps_the_text_of_a_rule_whose_start_another_rule_calls_unknown(world: World) -> None:
+    def create(key: str, **dates: Any) -> None:
+        assert world("update_world_model", episode_ids=[world.reviewed("x")], ops=[_create(key, **dates)])["status"] == "ok"
+
+    create("x", effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "then": "old X"}])
+    create("y", effective_from="2026-12-01", earlier=[{"until": "2026-12-01", "since": "2026-10-01", "then": "old Y"}])
+    middle = {"until": "2026-12-01", "then": "X and old Y"}
+    for earlier, status in (([{**middle, "since": "2026-10-01"}], "error"), ([middle, {"until": "2026-10-01", "then": "old X"}], "ok")):
+        content = {**RULE, "effective_from": "2026-12-01", "earlier": earlier}
+        answer = world("update_world_model", episode_ids=[world.reviewed("one")],
+                       ops=[{"op": "merge", "kind": "rule", "key": "z", "sources": ["x", "y"], "content": content}])
+        assert answer["status"] == status, answer
+    assert "old X" in world.session("s2")("start_task", goal="publishing")["brief"]
 
 
 def test_marks_follow_every_operation_of_a_batch_and_a_restored_text_is_shown(world: World) -> None:
