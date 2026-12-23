@@ -9,6 +9,7 @@ import pytest
 
 from turbo_memory_mcp.identity import ProjectIdentity
 from turbo_memory_mcp.migrations import (
+    REGISTRY,
     Migration,
     Subsystem,
     apply_pending,
@@ -55,10 +56,13 @@ def store(tmp_path: Path) -> MemoryStore:
 
 @pytest.fixture(autouse=True)
 def _isolate_registry_and_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Restore the real chain afterwards: leaving it empty made later test files
+    # in the same process see no pending migration.
+    saved = list(REGISTRY)
     clear_registry()
     monkeypatch.setenv("TQMEMORY_MIGRATION_LOG_PATH", str(tmp_path / "migration.log"))
     yield
-    clear_registry()
+    REGISTRY[:] = saved
 
 
 # --------------------------------------------------------------------------- #
