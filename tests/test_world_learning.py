@@ -453,10 +453,9 @@ def test_three_checked_successes_of_one_kind_offer_a_procedure_with_growing_paus
     for number in range(1, 13):
         world("start_task", goal=f"package {number}", task_type="publishing")
         done = world("finish_task", outcome="success", outcome_source="check", feedback="accepted")
-        block = done.get("learning", {})
-        if "procedure_candidates" in {**block, **block.get("learning_due", {})}:
+        if "procedure_candidates" in done.get("learning", {}):
             offered.append(number)
-    assert offered[0] == 3 and 12 in offered and len(offered) <= 5
+    assert offered == [3, 6, 12]
     for number in range(3):
         world("start_task", goal=f"note {number}", task_type="notes")
         last = world("finish_task", outcome="success", outcome_source="agent")

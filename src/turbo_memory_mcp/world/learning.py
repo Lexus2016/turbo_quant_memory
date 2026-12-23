@@ -44,9 +44,12 @@ _ASK = (
     "If nothing is worth keeping, pass ops=[]."
 )
 _PROCEDURE_HINT = (
-    "This work keeps succeeding. If its steps are mechanical, write them once with save_procedure: code that does all of "
-    "them, from gathering the data to the finished result, tests from accepted cases, rule_keys of the rules it applies. "
-    "Then run `turbo-memory-mcp procedure test <key>`; next time one command replaces the steps."
+    "You have now done this work by hand several times with the same rules. If more of it is coming, write it down as a "
+    "program BEFORE the next item: every later item, in this session and in every other, then costs one command instead "
+    "of several steps, and no rule is forgotten. Call save_procedure(manifest, code, tests): code that performs all the "
+    "mechanical steps itself (it may run the same project commands you ran, through subprocess) and prints the finished "
+    "result; rule_keys of the rules it applies; tests from items already accepted. Then run "
+    "`turbo-memory-mcp procedure test <key>`."
 )
 _NUMBER_RE = re.compile(r"\d+")
 _QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
@@ -85,18 +88,14 @@ def due_block(world: WorldStore, queue: Mapping[str, Mapping[str, Any]]) -> dict
     episodes = pending_episodes(world, queue)[:LEARNING_MAX_EPISODES]
     if not episodes:
         return None
-    suggestions = repeated_work(world)
     for text_limit in (600, 300, 150, 80):
         block: dict[str, Any] = {
             "ask": _ASK,
             "episodes": [_episode_card(episode, text_limit) for episode in episodes],
             "waiting": len(queue["pending"]),
         }
-        if suggestions:
-            block["procedure_candidates"] = suggestions[:1]
         if _size(block) <= LEARNING_MAX_TOKENS:
             return block
-    block.pop("procedure_candidates", None)
     while len(block["episodes"]) > 1 and _size(block) > LEARNING_MAX_TOKENS:
         block["episodes"].pop()
     return block
@@ -264,7 +263,7 @@ def _add_reminders(
         if due is not None:
             block["learning_due"] = due
             session["due_at_call"] = session["calls"]
-    if tool == "finish_task" and "procedure_candidates" not in block.get("learning_due", {}):
+    if tool == "finish_task":
         offers = [item for item in repeated_work(world) if _offer_is_due(item["times"])]
         if offers:
             block["procedure_candidates"] = offers[:1]
