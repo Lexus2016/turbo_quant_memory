@@ -116,10 +116,6 @@ def _tool_health(kwargs: Mapping[str, Any], *, cwd: Any, environ: Any) -> Any:
 TOOL_HANDLERS["health"] = _tool_health
 
 
-# health reports this process's own lifecycle state, so its handler lives here.
-TOOL_HANDLERS["health"] = _tool_health
-
-
 def _migration_pending_signal(
     *, cwd: Any = None, environ: Any = None
 ) -> tuple[bool, str | None]:
