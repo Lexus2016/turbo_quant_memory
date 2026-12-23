@@ -7,6 +7,7 @@ import html
 import json
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from html.entities import html5
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
 
@@ -18,14 +19,18 @@ if TYPE_CHECKING:
 MASK = "***"
 _MIN_FORM_CHARS = 4
 _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
-# \\uXXXX (a pair for a character beyond the basic plane), \\xXX, an HTML reference, an ASCII percent code,
-# and any other run of backslashes.
+# One escaped character: \uXXXX (a pair beyond the basic plane), \u{X}, \UXXXXXXXX, \xXX and %XX (several for one
+# character in UTF-8), an octal code, a numeric or named HTML reference. Any other run of backslashes is a match too.
 _ESCAPE_LAYERS = 4
 _LINE_CHARS = str.maketrans("\a\b\f\n\r\t\v", "abfnrtv")
+_HEX = "[0-9a-fA-F]"
 _ANY_ESCAPE_RE = re.compile(
-    r"\\+u([dD][89abAB][0-9a-fA-F]{2})\\+u([dD][c-fC-F][0-9a-fA-F]{2})"
-    r"|\\+u([0-9a-fA-F]{4})|\\+x([0-9a-fA-F]{2})|&#[xX]0*([0-9a-fA-F]{1,5});|%([0-7][0-9a-fA-F])"
-    r"|&#0*([0-9]{1,6});|\\+"
+    rf"\\+u([dD][89abAB]{_HEX}{{2}})\\+u([dD][c-fC-F]{_HEX}{{2}})"
+    rf"|((?:\\+x|%)[c-dC-D]{_HEX}(?:\\+x|%)[89abAB]{_HEX}|(?:\\+x|%)[eE]{_HEX}(?:(?:\\+x|%)[89abAB]{_HEX}){{2}}"
+    rf"|(?:\\+x|%)[fF][0-4](?:(?:\\+x|%)[89abAB]{_HEX}){{3}})"
+    rf"|\\+u({_HEX}{{4}})|\\+U({_HEX}{{8}})"
+    rf"|\\+u\{{({_HEX}{{1,6}})\}}|\\+x({_HEX}{{2}})|&#[xX]0*({_HEX}{{1,6}});|%([0-7]{_HEX})"
+    r"|\\+([0-3][0-7]{2})|&#0*([0-9]{1,7});|&([a-zA-Z][a-zA-Z0-9]{1,30};)|\\+"
 )
 # A stored value such as "postgres" or "admin" is also an ordinary word. Refusing every text that
 # holds it would stop learning, so only values that cannot be a word are looked for.
@@ -59,78 +64,97 @@ def _escaped(text: str) -> set[str]:
     return layer
 
 
-def secret_forms(value: str) -> set[str]:
-    """The ways a program is likely to print a value: raw, escaped up to three times, base64 and hex."""
+def _encoded(value: str) -> set[str]:
+    """Base64 and hex: the encodings that leave nothing of the value readable."""
 
-    value = value.strip()  # a value stored from a file often ends in a line break that no text repeats
-    if not value:
-        return set()
     raw = value.encode("utf-8")
     forms = {raw.hex(), raw.hex().upper()}
     for encode in (base64.b64encode, base64.urlsafe_b64encode):
         text = encode(raw).decode("ascii")
-        forms.update({text, text.rstrip("="), quote(text, safe=""), quote(text), text.replace("/", "\\/")})
+        forms.update({text, text.rstrip("=")})
         # Inside a longer text, such as "user:password", the same bytes encode differently at each of
         # three offsets. These are the characters that depend on nothing but the secret.
         for offset in range(3):
             shifted = encode(b"\0" * offset + raw).decode("ascii").rstrip("=")
             whole = (offset + len(raw)) * 8 // 6
             forms.add(shifted[-(-offset * 8 // 6):whole])
+    return forms
+
+
+def secret_forms(value: str) -> set[str]:
+    """The ways a program is likely to print a value: raw, escaped up to three times, base64 and hex."""
+
+    value = value.strip()  # a value stored from a file often ends in a line break that no text repeats
+    if not value:
+        return set()
+    forms = _encoded(value)
+    for text in list(forms):
+        forms.update({quote(text, safe=""), quote(text), text.replace("/", "\\/")})
     once = _escaped(value)
     twice = {form for text in once for form in _escaped(text)}
     forms.update({value}, once, twice, (json.dumps(text)[1:-1] for text in twice))
     return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
 
 
-def plain_view(text: str) -> tuple[str, list[int]]:
-    """``text`` with its escapes undone, and where in ``text`` each character of the result begins.
+def plain_view(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """``text`` with its escapes undone, and which part of ``text`` each character of the result stands for.
 
     A program may escape any character it likes, so the variants of a secret
     cannot all be listed; undoing the escapes leaves one. Backslashes are left
     out: before an escape, one that belongs to the secret looks like one more
     level of nesting. For the same reason a line break becomes the letter that
-    escapes write it with. The last position is the end of the text.
+    escapes write it with.
     """
 
-    view, starts = _undone_once(text)
-    for _ in range(_ESCAPE_LAYERS - 1):  # %5C%75 and the like: undoing one escape can complete another
+    view, spans = _undone_once(text)
+    for _ in range(_ESCAPE_LAYERS - 1):  # &amp;#39; and the like: undoing one escape can complete another
         if _ANY_ESCAPE_RE.search(view) is None:
             break
         view, inner = _undone_once(view)
-        starts = [starts[position] for position in inner]
-    return view.translate(_LINE_CHARS), starts
+        spans = [(spans[first][0], spans[last - 1][1]) for first, last in inner]
+    return view.translate(_LINE_CHARS), spans
 
 
-def _undone_once(text: str) -> tuple[str, list[int]]:
+def _undone_once(text: str) -> tuple[str, list[tuple[int, int]]]:
     view: list[str] = []
-    starts: list[int] = []
+    spans: list[tuple[int, int]] = []
     cursor = 0
     for match in _ANY_ESCAPE_RE.finditer(text):
-        view.append(text[cursor:match.start()])
-        starts.extend(range(cursor, match.start()))
-        shown = _undone(match).replace("\\", "")
-        view.append(shown)
-        starts.extend([match.start()] * len(shown))
+        shown = _undone(match)
+        if shown is None:
+            continue  # only looks like an escape
+        shown = shown.replace("\\", "")
+        view += [text[cursor:match.start()], shown]
+        spans.extend((position, position + 1) for position in range(cursor, match.start()))
+        spans.extend([match.span()] * len(shown))
         cursor = match.end()
     view.append(text[cursor:])
-    starts.extend(range(cursor, len(text) + 1))
-    return "".join(view), starts
+    spans.extend((position, position + 1) for position in range(cursor, len(text)))
+    return "".join(view), spans
 
 
-def _undone(match: re.Match[str]) -> str:
-    high, low, *codes, decimal = match.groups()
+def _undone(match: re.Match[str]) -> str | None:
+    high, low, several, *codes, octal, decimal, name = match.groups()
     if high:
         return chr(0x10000 + ((int(high, 16) - 0xD800) << 10) + int(low, 16) - 0xDC00)
-    code = next((item for item in codes if item), None)
-    if code is not None:
-        return chr(int(code, 16))
-    return chr(int(decimal)) if decimal else ""
+    if several:
+        return bytes.fromhex(re.sub(r"\\+x|%", "", several)).decode("utf-8", errors="replace")
+    if name:
+        return html5.get(name)
+    if octal:
+        return chr(int(octal, 8))
+    if decimal:
+        codes = [f"{int(decimal):x}"]
+    code = next((int(item, 16) for item in codes if item), None)
+    if code is None:
+        return ""
+    return chr(code) if code < 0x110000 else None
 
 
 def plain_secrets(secrets: Iterable[str]) -> list[str]:
     """What to look for in a ``plain_view``, longest first."""
 
-    views = {plain_view(value.strip())[0] for value in secrets}
+    views = {form for value in secrets if value.strip() for form in (plain_view(value.strip())[0], *_encoded(value.strip()))}
     return sorted((view for view in views if len(view) >= _MIN_FORM_CHARS), key=len, reverse=True)
 
 
@@ -157,12 +181,12 @@ def _replace(text: str, forms: Sequence[str], plain: Sequence[str]) -> str:
     if _ANY_ESCAPE_RE.search(text) is None:
         return text
     for secret in plain:
-        view, starts = plain_view(text)
+        view, spans = plain_view(text)
         parts, cursor, found = [], 0, view.find(secret)
         while found >= 0:
             end = found + len(secret)
-            parts += [text[cursor:starts[found]], MASK]
-            cursor, found = starts[end], view.find(secret, end)
+            parts += [text[cursor:spans[found][0]], MASK]
+            cursor, found = spans[end - 1][1], view.find(secret, end)
         text = "".join([*parts, text[cursor:]])
     return text
 

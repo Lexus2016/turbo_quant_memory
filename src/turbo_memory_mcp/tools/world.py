@@ -133,7 +133,7 @@ def start_task_impl(
         text = " ".join(str(goal or "").split())[:_MAX_GOAL_CHARS] if hook else text_field(goal, "goal")
         kind = text_field(task_type, "task_type", required=False).lower()
         budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
-        ensure_no_secrets(world, [str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
+        ensure_no_secrets(world, [str(goal or ""), str(task_type or "")])  # the whole goal: a cut could hide most of a credential
         notes = related_notes(world, text)  # searched before the lock that other processes wait for
         with world.lock():
             world.read_index()  # a damaged model is refused here, before an episode is opened
@@ -349,6 +349,9 @@ def update_world_model_impl(
             # rule or changed one field may know no more than its name, or only an older text that another
             # session has replaced since: that adds nothing to what it has seen.
             written = {item["id"] for item in batch.applied if item["op"] in {"create", "merge"}}
+            for op, item in zip(ops, batch.applied, strict=True):
+                if op.get("restore_version") is not None:
+                    session["given"].pop(item["id"], None)  # an old text is back; this session may never have seen it
             for item in batch.applied:
                 mark = f"{item['version']}:{item['status']}"
                 seen = session["given"].get(item["id"], "")

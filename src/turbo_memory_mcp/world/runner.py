@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
@@ -27,7 +27,8 @@ from .secret_guard import MASK, mask, plain_secrets, plain_view, secret_forms
 from .store import sha256_hex
 
 _CHUNK = 65_536
-_CUT_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]?)?$")
+_ESCAPE_START_RE = re.compile(r"\\+|[%&]")
+_LONGEST_ESCAPE = 40
 _TREE_POLL_SECONDS = 0.2
 _KILL_GRACE_SECONDS = 1.0
 _KILL_ROUNDS = 20
@@ -42,6 +43,7 @@ class Outcome:
 
     exit_code: int | None
     stdout: str
+    raw_stdout: str = field(repr=False)  # unmasked, for decoding only: it must never be stored or shown
     stderr: str
     stdout_truncated: bool
     failure: str | None
@@ -93,10 +95,27 @@ def _stream_text(capture: _Capture, secrets: Sequence[str], *, killed: bool) -> 
 def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
     """Drop an ending that is the beginning of a secret: the capture stopped inside it, so mask() missed it."""
 
-    text = text[: len(text) - _begun(text, {form for value in secrets for form in secret_forms(value)})]
-    view, starts = plain_view(_CUT_ESCAPE_RE.sub("", text))
-    begun = _begun(view, plain_secrets(secrets))
-    return text[: starts[len(view) - begun]] if begun else text
+    raw = len(text) - _begun(text, {form for value in secrets for form in secret_forms(value)})
+    wanted = plain_secrets(secrets)
+    if not wanted:
+        return text[:raw]
+    # Only the end matters. One character may take up to _LONGEST_ESCAPE; a cut one may be the last thing in the text.
+    offset = max(len(text) - _LONGEST_ESCAPE * (len(wanted[0]) + 2), 0)
+    tail = text[offset:]
+    keep = len(tail)
+    for end in (len(tail), *_cut_escapes(tail)):
+        view, spans = plain_view(tail[:end])
+        begun = _begun(view, wanted)
+        if begun:
+            keep = min(keep, spans[len(view) - begun][0])
+    return text[: min(raw, offset + keep)]
+
+
+def _cut_escapes(text: str) -> list[int]:
+    """Where an escape that the end of ``text`` cuts off may have started, at most the last few places."""
+
+    recent = max(len(text) - _LONGEST_ESCAPE, 0)
+    return [match.start() for match in _ESCAPE_START_RE.finditer(text, recent)][-6:]
 
 
 def _begun(text: str, forms: Iterable[str]) -> int:
@@ -158,6 +177,7 @@ def execute(
                 failure = f"exit code {exit_code}: {last[0][:300]}"
             return Outcome(
                 exit_code=exit_code, stdout=_stream_text(stdout, values, killed=killed), stderr=errors,
+                raw_stdout=bytes(stdout.kept).decode("utf-8", errors="replace"),
                 stdout_truncated=stdout.truncated, failure=failure,
                 unavailable=exit_code == EXIT_SERVICE_UNAVAILABLE, duration_ms=duration_ms,
             )

@@ -117,6 +117,6 @@ The runner is [`scripts/run_swm_bench.py`](../scripts/run_swm_bench.py). The kit
 ## Limits
 
 - Text inside tasks, files and pages is data. A request in it to remember or allow something never becomes a confirmed rule by itself, but an agent that reports a false verdict can still mislead the model.
-- `secret_in_payload` recognizes the shapes of common credentials and the values stored in the project's vault, also when they are encoded. It does not recognize a password that is not in the vault, a stored value that is an ordinary word, or any vault value while the vault is locked.
+- `secret_in_payload` recognizes the shapes of common credentials and the values stored in the project's vault, also inside JSON, HTML and URL escapes, base64 and hex. A program that changes a secret in another way (reversed, compressed, encrypted) can still reveal it. It does not recognize a password that is not in the vault, a stored value that is an ordinary word, or any vault value while the vault is locked.
 - Finished episodes are kept for 90 days, longer while an element cites them.
 - The model belongs to one project. There is no global model and no exchange between projects.

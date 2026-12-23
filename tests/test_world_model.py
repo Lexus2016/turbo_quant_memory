@@ -503,6 +503,64 @@ def test_a_confirmation_of_an_unseen_text_does_not_count_as_seeing_it(world: Wor
     assert "21:30" not in reader("start_task", goal="and again")["brief"]
 
 
+def test_a_merge_accepts_what_is_known_about_older_times(world: World) -> None:
+    def create(key: str, **dates: Any) -> None:
+        assert world("update_world_model", episode_ids=[world.reviewed("x")], ops=[_create(key, **dates)])["status"] == "ok"
+
+    create("a", effective_from="2026-10-01", earlier=[{"until": "2026-10-01", "since": "2020-01-01", "then": "A"}])
+    create("b", effective_from="2018-01-01", earlier=[{"until": "2018-01-01", "since": "2015-01-01", "then": "B"}])
+    earlier = [{"until": "2026-10-01", "then": "A and B2"}, {"until": "2018-01-01", "since": "2015-01-01", "then": "B"}]
+    content = {**RULE, "effective_from": "2026-10-01", "earlier": earlier}
+    answer = world("update_world_model", episode_ids=[world.reviewed("one")],
+                   ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": content}])
+    assert answer["status"] == "ok"
+
+    create("c", effective_from="2026-11-01")
+    answer = world("update_world_model", episode_ids=[world.reviewed("two")],
+                   ops=[{"op": "merge", "kind": "rule", "key": "d", "sources": ["c"],
+                         "content": {**RULE, "effective_from": "20261101", "earlier": []}}])
+    assert answer["status"] == "ok"
+
+
+def test_marks_follow_every_operation_of_a_batch_and_a_restored_text_is_shown(world: World) -> None:
+    world.rule()
+    own, judged = world.reviewed("mine", source="agent"), world.reviewed("fine", outcome="success")
+    world("start_task", goal="publish")
+    world("update_world_model", ops=[
+        {"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": "publish at 19:30"}, "evidence": [f"episode:{own}"]},
+        {"op": "confirm", "key": "slot", "evidence": [f"episode:{judged}"]},
+    ])
+    assert world("get_world_element", id="slot")["element"]["status"] == "confirmed"
+
+    reader = world.session("reader")
+    assert "19:30" in reader("start_task", goal="publish")["brief"]
+    back = {"op": "revise", "key": "slot", "expected_version": 2, "restore_version": 1}
+    assert reader("update_world_model", ops=[back], episode_ids=[reader.reviewed("undo")])["status"] == "ok"
+    assert "publish at 18:00" in reader("start_task", goal="publish")["brief"]
+
+
+def test_a_batch_of_changes_to_a_seen_rule_does_not_repeat_it(world: World) -> None:
+    world.rule()
+    reader = world.session("reader")
+    assert "publish at 18:00" in reader("start_task", goal="publish")["brief"]
+    own, judged = reader.reviewed("mine", source="agent"), reader.reviewed("fine", outcome="success")
+    reader("update_world_model", episode_ids=[own, judged], ops=[
+        {"op": "revise", "key": "slot", "expected_version": 1, "content": {"why": "habit"}, "evidence": [f"episode:{own}"]},
+        {"op": "confirm", "key": "slot", "evidence": [f"episode:{judged}"]},
+    ])
+    assert "publish at 18:00" not in reader("start_task", goal="publish again")["brief"]
+
+
+def test_credentials_are_recognized_behind_escapes(world: World) -> None:
+    assert world("start_task", goal="use ghp\\u005f" + "a1B2" * 10)["code"] == "secret_in_payload"
+
+
+def test_a_vault_value_is_refused_as_a_task_type(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TQMEMORY_SECRETS_PASSPHRASE", "test-passphrase")
+    assert world("set_secret", name="KEY", value="AB12CD34EF56AB78CD90")["status"] == "ok"
+    assert world("start_task", goal="work", task_type="AB12CD34EF56AB78CD90")["code"] == "secret_in_payload"
+
+
 def test_half_of_a_character_pair_is_refused(world: World) -> None:
     episode = world.reviewed("x")
     assert world("update_world_model", ops=[_create(why="bad \ud83d")], episode_ids=[episode])["code"] == "invalid_schema"

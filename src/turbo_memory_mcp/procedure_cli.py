@@ -245,7 +245,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     if outcome.stdout_truncated:
         return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
     try:
-        decoded = json.loads(outcome.stdout)
+        decoded = json.loads(outcome.raw_stdout)  # masking first could break the JSON
         output = mask_json(decoded, [*secrets.values(), *known])
         if output != decoded:
             outcome = replace(outcome, stdout=json.dumps(output, ensure_ascii=False))

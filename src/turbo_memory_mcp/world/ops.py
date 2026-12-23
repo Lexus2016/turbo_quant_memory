@@ -334,7 +334,7 @@ class Batch:
             dates = {content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))}
             missing = sorted(day for day in dates if day and (start is None or earlier is None or day not in named))
             unknown = content["earlier"][-1].get("since") if content.get("earlier") else None
-            if not missing and unknown and since < unknown:
+            if not missing and unknown and since < unknown and not any(day and day <= unknown for day in named):
                 raise invalid(
                     f"what {self.elements[element_id]['key']} said before {unknown} is not known, and the merged text claims to know",
                     f"Put since='{unknown}' into the last item of content.earlier, or effective_from='' to drop all dates.",

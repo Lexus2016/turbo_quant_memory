@@ -1159,7 +1159,12 @@ def test_a_failed_write_keeps_the_old_file(shell: Shell, monkeypatch: pytest.Mon
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "write_bytes", full)
-        patch.setattr(runner, "execute", lambda *_, **__: runner.Outcome(0, '{"result": 4}', "", False, None, False, 1))
+        printed = '{"result": 4}'
+        outcome = runner.Outcome(
+            exit_code=0, stdout=printed, raw_stdout=printed, stderr="", stdout_truncated=False, failure=None,
+            unavailable=False, duration_ms=1,
+        )
+        patch.setattr(runner, "execute", lambda *_, **__: outcome)
         code, answer = shell("run", "double", "--input", '{"n": 2}', "--output", "out.json")
     assert code == 1 and answer["output"] == {"result": 4} and "disk full" in answer["message"]
     assert Path("out.json").read_text(encoding="utf-8") == "before" and not list(Path().glob(".out.json*"))
@@ -1405,10 +1410,71 @@ def test_random_escaping_never_hides_a_secret() -> None:
         assert runner.MASK in runner.mask(f"<{text}>", [secret]), (secret, text)
 
 
-@pytest.mark.parametrize("kept", [4, 7, 8, 9, 12, 20])
-def test_a_cut_inside_an_escaped_secret_leaves_no_part_of_it(kept: int) -> None:
-    capture = type("Capture", (), {"truncated": True, "kept": ("x" * 50 + ODD_FORMS[0][:kept]).encode()})()
-    assert runner._stream_text(capture, [ODD_SECRET], killed=False) == "x" * 50
+QUOTED_SECRET = "Zq7'k\"R<w9&Lm2/xP"
+MIXED_FORMS = [
+    (QUOTED_SECRET, "Zq7&#39;k&#34;R&lt;w9&amp;Lm2/xP"), (QUOTED_SECRET, "Zq7'k&quot;R&lt;w9&amp;Lm2/xP"),
+    (QUOTED_SECRET, "Zq7&amp;#39;k&amp;quot;R&lt;w9&amp;amp;Lm2/xP"), (ODD_SECRET, "Zq7'k%2BR%3Dw9%26Lm2%2FxP"),
+    ("pä'sw0rd!1x", "p%C3%A4'sw0rd!1x"), ("pä'sw0rd!1x", r"p\xc3\xa4\x27sw0rd!1x"), (ODD_SECRET, r"Zq7\u{27}k+R=w9&Lm2/xP"),
+    (ODD_SECRET, r"Zq7\047k\053R=w9&Lm2/xP"), (ODD_SECRET, r"Zq7\U00000027k+R=w9&Lm2/xP"),
+    ("a🎬b'cdef12", r"a\ud83c\udfacb\u0027cdef12"), ("a🎬b'cdef12", "a%F0%9F%8E%ACb'cdef12"),
+    ("first\nsec'ond", r"first\\nsec\\u0027ond"), ("x>>>?secret-value~~", r"eD4\u002BPj9zZWNyZXQtdmFsdWV\u002Bfg=="),
+]
+
+
+@pytest.mark.parametrize(("secret", "form"), MIXED_FORMS)
+def test_mixed_escapes_are_masked_and_their_neighbours_kept(secret: str, form: str) -> None:
+    for before, after in (("{", "}"), ('\\"', '\\"}'), ("a\\\\", "\\\\b"), ("&lt;", "&gt;"), ("%20", "%20")):
+        assert runner.mask(before + form + after, [secret]) == before + runner.MASK + after
+
+
+@pytest.mark.parametrize(("secret", "form"), [*MIXED_FORMS[:-1], *((ODD_SECRET, form) for form in ODD_FORMS)])
+def test_a_cut_anywhere_in_an_escaped_secret_leaves_no_part_of_it(secret: str, form: str) -> None:
+    for kept in range(1, len(form)):
+        capture = type("Capture", (), {"truncated": True, "kept": ("y" * 50 + form[:kept]).encode()})()
+        # Until the first character is whole, a harmless piece of its escape may stay.
+        assert len(runner._stream_text(capture, [secret], killed=False)) <= 55, form[:kept]
+
+
+@pytest.mark.parametrize("flood", ["\\" * 65_535 + "z", "\\" * 65_536, "%25" * 21_800, "&" * 65_536, "&" + "a" * 65_000, "\\u00" * 16_000])
+def test_no_output_makes_masking_slow(flood: str) -> None:
+    capture = type("Capture", (), {"truncated": True, "kept": flood.encode()})()
+    began = time.monotonic()
+    runner._stream_text(capture, [ODD_SECRET, QUOTED_SECRET], killed=False)
+    assert time.monotonic() - began < 3
+
+
+@pytest.mark.parametrize(("secret", "answer", "shown"), [
+    (ODD_SECRET, json.dumps({"result": json.dumps({"t": ODD_SECRET}).replace("'", r"\u0027")}), json.dumps({"t": runner.MASK})),
+    ("nSecret-1x9'k", json.dumps({"result": "line\nSecret-1x9'k"}), "line\nSecret-1x9'k"),  # the n belongs to the line break
+])
+def test_masking_cannot_make_a_good_answer_invalid(shell: Shell, secret: str, answer: str, shown: str) -> None:
+    shell.world("set_secret", name="API_KEY", value=secret)
+    shell.save(code="print(open('answer.txt').read())\n", output_schema={}, tests=[{"input": {"n": 1}, "expected_output": 1}])
+    Path("answer.txt").write_text("1", encoding="utf-8")
+    assert shell("test", "double")[0] == 0
+    Path("answer.txt").write_text(answer, encoding="utf-8")
+    code, report = shell("run", "double", "--input", '{"n": 1}')
+    assert code == 0 and report["output"]["result"] == shown
+    assert shell.status() == "verified"
+
+
+def test_a_private_output_file_is_never_readable_by_others(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    shell.save()
+    private = Path("private.json")
+    private.write_text("before", encoding="utf-8")
+    private.chmod(0o600)
+    seen: list[int] = []
+    real = shutil.copymode
+
+    def watched(source: Any, target: Any) -> None:
+        seen.append(Path(target).stat().st_mode & 0o077)
+        real(source, target)
+
+    monkeypatch.setattr("turbo_memory_mcp.procedure_cli.shutil.copymode", watched)
+    assert shell("run", "double", "--input", '{"n": 1}', "--output", "private.json")[0] == 0
+    assert len(seen) == 1 and (sys.platform == "win32" or seen == [0])
 
 
 @pytest.mark.parametrize("ending", ["raise RuntimeError(text)", "print(text, 'and more')", "print(text, file=sys.stderr); sys.exit(75)",
