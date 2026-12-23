@@ -214,7 +214,7 @@ def _fields(text: str, depth: int) -> list[_Field]:
         if inside is not None:
             fields.append(_field(name, inside, depth))
             if text[match.end():match.end() + 1] in _AFTER_QUOTES:
-                continue
+                continue  # the quotes say where it ends
         # Nothing says where the value ends, so every reading of it counts: a password may hold any separator.
         readings = {match.group(6) or ""}
         for pattern in _READINGS:

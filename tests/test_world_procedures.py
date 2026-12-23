@@ -1662,6 +1662,7 @@ PART = "Qm7x-made-up-91"
     (f"https://api.example.com/v1?api_key={PART}&region=eu-west-1", {PART}),
     (f"host=db.example.com port=5432 user=svc-reports password={PART} dbname=orders", {PART}),
     (f"Server=db.example.com;Database=orders;User Id=svc;Password='two words {PART}'", {f"two words {PART}"}),
+    (f"Server=db.example.com;Password='two words {PART}';Database=orders", {f"two words {PART}"}),
     (f'# prod\nDB_HOST=db.example.com\nexport DB_PASSWORD="sunshine"\nAPI_TOKEN={PART}\nREGION=eu-west-1\n', {"sunshine", PART}),
     (f"db:\n  host: db.example.com\n  password: {PART}\n  port: 5432\n", {PART}),
     (json.dumps({"SecretString": json.dumps({"user": "svc", "password": PART})}), {PART, json.dumps({"user": "svc", "password": PART})}),
@@ -1708,6 +1709,8 @@ PEM = f"-----BEGIN MADE UP-----\nMII{PART}\n-----END MADE UP-----"
     (f"Server=a;Password=correct horse {PART};X=1", f"correct horse {PART}"),
     (f'KEY="{PEM}"\nX=1', PEM),
     ("key: |\n  " + PEM.replace("\n", "\n  ") + "\nnext: 1\n", PEM),
+    ("key: |\r\n  " + PEM.replace("\n", "\r\n  ") + "\r\nnext: 1\r\n", PEM),
+    (f"https://x.example/?token=Kq;{PART},x&raw", f"Kq;{PART},x"),
     (f"postgresql://svc:{PART}#Lq81@db.example.com/x", f"{PART}#Lq81"),
     (f"postgresql://svc:a/b?{PART}@db.example.com/x", f"a/b?{PART}"),
     (f"postgresql://svc:a/{PART}@db.example.com/x?mail=b@c.example", f"a/{PART}"),
@@ -1776,9 +1779,11 @@ def test_a_vault_that_cannot_be_read_refuses_the_run(shell: Shell, monkeypatch: 
     assert code == 2 and answer["status"] == "refused"
 
 
-def test_masking_with_a_large_configuration_is_quick() -> None:
-    value = "\n".join(f"SERVICE_{number}_PASSWORD=pw{number * 7919}x{number}&{number}" for number in range(600))
+@pytest.mark.parametrize("separator", ["\n", " "], ids=["lines", "one-line"])
+def test_masking_with_a_large_configuration_is_quick(separator: str) -> None:
+    value = separator.join(f"SERVICE_{number}_PASSWORD=pw{number * 7919}x{number}&{number}" for number in range(600))
     parts = [value, *secret_parts(value, declared=True)]
+    assert sum(map(len, parts)) < 5 * len(value)
     began = time.process_time()
     assert runner.mask(f"a pw7919x1&1 b {'text ' * 2000}", parts).startswith("a *** b")
     assert time.process_time() - began < 8
