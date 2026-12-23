@@ -1,1 +1,1 @@
-"""Tool families. Each module holds the implementations and dispatch handlers of one namespace."""
+"""Tool families. Each module holds the implementations of one namespace."""

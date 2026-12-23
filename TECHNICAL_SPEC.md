@@ -254,12 +254,13 @@ Enforcement points:
 
 | Module | Responsibility |
 |---|---|
-| `server.py` | process lifecycle: daemon role, startup migration, failover, shutdown, the `health` handler; re-exports the public names so existing imports keep working |
+| `server.py` | process lifecycle: daemon role, startup migration, failover, shutdown, the `health` handler; re-exports the names in its `__all__`, so existing imports keep working |
 | `mcp_app.py` | the MCP tool catalog: signatures, descriptions, server instructions |
 | `dispatcher.py` | the handler table, scope locks per call, cwd/env resolution, proxying to the primary |
 | `dispatch_common.py` | helpers shared by the dispatcher and the tool families |
 | `index_sync.py` | budgeted refresh, repair and rebuild of the derived retrieval index |
-| `tools/notes.py`, `tools/search.py`, `tools/graph.py`, `tools/docs.py`, `tools/secrets.py`, `tools/namespace.py`, `tools/workspace.py` | implementations and handlers of one tool family each |
+| `tools/notes.py`, `tools/search.py`, `tools/graph.py`, `tools/docs.py`, `tools/secrets.py`, `tools/namespace.py` | implementations and dispatch handlers of one tool family each |
+| `tools/workspace.py` | bodies of the workspace tools; they run in the client's own process and bypass the dispatcher |
 
 A test that replaces a name must patch the module that looks the name up, not
 the `server` facade: patching a re-export changes nothing.
