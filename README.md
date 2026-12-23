@@ -183,6 +183,8 @@ The agent keeps what the project's work has proved: confirmed rules with their r
 
 On by default; `TQMEMORY_WORLD_MODEL=0` in the server's environment turns it off. Details and limits: [docs/world-model.md](docs/world-model.md).
 
+Research behind it: [how a symbolic world model (SWM) works and how to build one](https://murable.page/p/neocognition-stroyt-swm-yz-karty-po-znanyy-byznesa-y-navykov-c3488d1e44/) (in Russian).
+
 ## Automatic index maintenance
 
 The primary storage-owning MCP process checks retrieval indexes immediately after startup and every six hours while it runs. It optimizes tables that have unindexed full-text rows or versions older than seven days. Work runs in the background under each project's in-process write lock; requests for that project may briefly receive a busy response while optimization holds the lock. Independent standalone or CLI writers are not covered by this lock; an optimization conflict is logged and retried on a later pass. Proxy clients and uncoordinated standalone fallback processes do not run maintenance. The source Markdown and canonical JSON notes are not changed. `turbo-memory-mcp index-status` reports table size, version age, and full-text coverage without modifying data.
