@@ -93,10 +93,13 @@ def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
 
     longest = 0
     for form in {form for value in secrets for form in secret_forms(value)}:
-        for size in range(min(len(form) - 1, len(text)), longest, -1):
-            if text.endswith(form[:size]):
-                longest = size
+        # Only where the last character of the text occurs in the form can a beginning of it end the text.
+        end = form.rfind(text[-1:], longest, min(len(form) - 1, len(text)))
+        while end >= longest and text:
+            if text.endswith(form[: end + 1]):
+                longest = end + 1
                 break
+            end = form.rfind(text[-1], longest, end)
     return text[: len(text) - longest]
 
 

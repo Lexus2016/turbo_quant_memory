@@ -98,8 +98,7 @@ def _sum_raw_source_bytes(store: MemoryStore, items: list[dict[str, object]]) ->
                 total += len(str(note["content"]).encode("utf-8"))
                 continue
             if source_kind == WORLD_SOURCE_KIND:
-                total += Path(str(item["source_path"])).stat().st_size
-                continue
+                continue  # its card is the whole element, so nothing was saved
             if source_kind == MARKDOWN_SOURCE_KIND and item.get("block_id"):
                 block = store.read_markdown_block(str(item["block_id"]))
                 total += len(str(block["content_raw"]).encode("utf-8"))

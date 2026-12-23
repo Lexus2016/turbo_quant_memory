@@ -29,6 +29,7 @@ from .schema import (
     TRUSTED_SOURCES,
     WorldError,
     check_transition,
+    element_id_for,
     invalid,
     text_field,
     text_list,
@@ -293,16 +294,29 @@ def judge_observations(
     return touched, changes
 
 
+def followed_rule(elements: Mapping[str, Mapping[str, Any]], rule_key: str) -> str:
+    """Id of the rule that a key in ``rule_keys`` leads to: after a merge, the one that took the old rule in."""
+
+    element_id = element_id_for(KIND_RULE, rule_key)
+    passed = set()
+    while element_id in elements and element_id not in passed and elements[element_id].get("merged_into"):
+        passed.add(element_id)
+        element_id = str(elements[element_id]["merged_into"])
+    return element_id
+
+
 def draft_dependents(
     elements: Mapping[str, dict[str, Any]], rule_key: str, content_of: Callable[[str], Mapping[str, Any]]
 ) -> list[str]:
     """A procedure carries out the rules it lists; once one changes, its tests prove nothing."""
 
     drafted = []
+    changed = element_id_for(KIND_RULE, rule_key)
     for element_id, entry in elements.items():
-        if entry["kind"] == KIND_PROCEDURE and entry["status"] != RETIRED and not entry.get("outdated_by") and (
-            rule_key in content_of(element_id)["rule_keys"]
-        ):
+        if entry["kind"] != KIND_PROCEDURE or entry["status"] == RETIRED or entry.get("outdated_by"):
+            continue
+        keys = content_of(element_id)["rule_keys"]
+        if rule_key in keys or changed in {followed_rule(elements, key) for key in keys}:
             set_status(entry, DRAFT, reason=f"rule {rule_key} changed")
             entry["outdated_by"] = rule_key
             drafted.append(element_id)
@@ -329,6 +343,7 @@ __all__ = [
     "close_session_episodes",
     "draft_dependents",
     "finish",
+    "followed_rule",
     "has_mismatch",
     "is_trusted",
     "judge_observations",

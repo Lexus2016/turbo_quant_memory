@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from .command import cli_command
-from .episodes import has_mismatch, is_trusted
+from .episodes import followed_rule, has_mismatch, is_trusted
 from .procedures import is_untested
 from .schema import (
     CONFIRMED,
@@ -72,10 +72,6 @@ _FEEDBACK_LIMITS = (_MAX_FEEDBACK_CHARS, 350, 160, 80)
 _CORRECTION_SHARE = 0.6
 
 
-def _span(item: Mapping[str, Any]) -> str:
-    return f"from {item['since']} to before {item['until']}" if "since" in item else f"before {item['until']}"
-
-
 def _period_text(item: Mapping[str, Any]) -> str:
     text = f"when {item['when']}: {item['then']}" if "when" in item else str(item["then"])
     if "exceptions" in item:
@@ -91,7 +87,12 @@ def dated_text(content: Mapping[str, Any]) -> str:
 
     if not content["effective_from"]:
         return ""
-    before = "".join(f"; dated {_span(item)}: {_period_text(item)}" for item in content["earlier"])
+    earlier = content["earlier"]
+    before = ""
+    for position, item in enumerate(earlier):
+        first_day = earlier[position + 1]["until"] if position + 1 < len(earlier) else item.get("since")
+        span = f"from {first_day} to before {item['until']}" if first_day else f"before {item['until']}"
+        before += f"; dated {span}: {_period_text(item)}"
     return f" [for work dated from {content['effective_from']}{before}]"
 
 
@@ -238,19 +239,30 @@ def rank(
     return [item[4] for item in ranked], unrelated
 
 
-def applied_rules(elements: Sequence[Mapping[str, Any]]) -> frozenset[str]:
-    """Keys of the rules that a procedure which can run now carries out."""
+def applied_rules(
+    elements: Sequence[Mapping[str, Any]], index: Mapping[str, Mapping[str, Any]], *, task_type: str
+) -> frozenset[str]:
+    """Ids of the confirmed rules that a procedure carries out in this task.
 
-    return frozenset(
-        rule_key for element in elements
-        if element["kind"] == KIND_PROCEDURE and (element["status"] == VERIFIED or is_untested(element))
-        and (element["content"]["effects"] != EFFECTS_EXTERNAL or element.get("approval") is not None)
-        for rule_key in element["content"]["rule_keys"]
-    )
+    The procedure must be able to run now and be made for this type of task. If
+    the type is unknown, it must be made for every type of task the rule is about.
+    """
 
-
-def is_applied(element: Mapping[str, Any], applied: Collection[str]) -> bool:
-    return element["kind"] == KIND_RULE and element["status"] == CONFIRMED and element["key"] in applied
+    rules = {element["id"]: element for element in elements if element["kind"] == KIND_RULE}
+    applied = set()
+    for element in elements:
+        if element["kind"] != KIND_PROCEDURE or not (element["status"] == VERIFIED or is_untested(element)):
+            continue
+        if element["content"]["effects"] == EFFECTS_EXTERNAL and element.get("approval") is None:
+            continue
+        made_for = set(element["task_types"])
+        for rule_key in element["content"]["rule_keys"]:
+            rule = rules.get(followed_rule(index, rule_key))
+            if rule is None or rule["status"] != CONFIRMED:
+                continue
+            if task_type in made_for if task_type and made_for else set(rule["task_types"]) <= made_for:
+                applied.add(str(rule["id"]))
+    return frozenset(applied)
 
 
 def build_brief(
@@ -273,8 +285,8 @@ def build_brief(
     if unrelated:
         notes.append(f"{unrelated} elements of other task types: semantic_search(source_filter='world').")
 
-    covered = [element for element in elements if is_applied(element, applied)]
-    elements = [element for element in elements if not is_applied(element, applied)]
+    covered = [element for element in elements if element["id"] in applied]
+    elements = [element for element in elements if element["id"] not in applied]
     covered_ids = [element["id"] for element in covered]
     listing = [_APPLIED_HEADER, *(_overflow_line(element) for element in covered)] if covered else []
 
@@ -379,4 +391,4 @@ def _more_corrections(count: int) -> str:
     return f"{count} more corrections wait: read consolidation_queue before you start."
 
 
-__all__ = ["append_notes", "applied_rules", "build_brief", "dated_text", "is_applied", "rank", "unlearned_corrections", "usable"]
+__all__ = ["append_notes", "applied_rules", "build_brief", "dated_text", "rank", "unlearned_corrections", "usable"]

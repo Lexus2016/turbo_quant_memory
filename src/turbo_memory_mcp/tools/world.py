@@ -30,6 +30,7 @@ from ..world.episodes import (
     sweep_idle,
 )
 from ..world.learning import (
+    NAMED_ONLY,
     attach,
     compose_brief,
     due_block,
@@ -48,6 +49,7 @@ from ..world.schema import (
     DEFAULT_BUDGET_TOKENS,
     DEGRADED,
     KIND_PROCEDURE,
+    KIND_RULE,
     MAX_BUDGET_TOKENS,
     MAX_LIST_ITEMS,
     MIN_BUDGET_TOKENS,
@@ -342,9 +344,15 @@ def update_world_model_impl(
             world.write_queue(queue)
             session = world.read_session(str(context["session"]))
             session["learned"] = int(session["learned"]) + learned
-            # The author knows what it just wrote; the next brief need not repeat it.
+            # The author knows a text it wrote whole; the next brief need not repeat it. Who confirmed a
+            # rule or changed one field may know no more than its name: that adds nothing to what it has seen.
             for item in batch.applied:
-                session["given"][item["id"]] = f"{item['version']}:{item['status']}"
+                mark = f"{item['version']}:{item['status']}"
+                seen = session["given"].get(item["id"])
+                if item["op"] in {"create", "merge"}:
+                    session["given"][item["id"]] = mark
+                elif seen is not None:
+                    session["given"][item["id"]] = (NAMED_ONLY if seen.startswith(NAMED_ONLY) else "") + mark
             world.write_session(session)
         changed = list(dict.fromkeys([*(item["id"] for item in batch.applied), *batch.drafted, *batch.retired()]))
         answer: dict[str, Any] = {
@@ -453,12 +461,19 @@ def record_run_impl(
 def _procedures_without(batch: Batch) -> list[dict[str, Any]]:
     """Procedures for the same tasks that do not carry out a rule this batch has just confirmed."""
 
-    changed = {item["key"] for item in batch.applied if item["status"] == CONFIRMED}
+    changed = {
+        item["key"] for item in batch.applied
+        if item["status"] == CONFIRMED and batch.elements[item["id"]]["kind"] == KIND_RULE
+    }
     found = []
     for element_id, entry in batch.elements.items():
         if entry["kind"] != KIND_PROCEDURE or entry["status"] == RETIRED or not changed:
             continue
-        missing = changed & set(procedures.rules_left_out(batch.elements, element_id, batch.content_of(element_id)))
+        try:
+            content = batch.content_of(element_id)
+        except WorldError:
+            continue  # a damaged procedure must not turn a batch that was applied into an error
+        missing = changed & set(procedures.rules_left_out(batch.elements, element_id, content))
         if missing:
             found.append({"key": entry["key"], "version": entry["version"], "rules": sorted(missing)})
     return found

@@ -572,7 +572,9 @@ def test_at_equal_relevance_trusted_elements_rank_above_hypotheses(world: World)
     assert items[0]["element_status"] == "confirmed"
 
 
-def test_answers_leave_out_bookkeeping_unless_all_of_it_is_asked_for(world: World) -> None:
+def test_answers_leave_out_bookkeeping_unless_all_of_it_is_asked_for(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
     world.rule()
     for number in range(5):
         world("update_world_model", episode_ids=[world.reviewed("again")], ops=[
@@ -582,7 +584,9 @@ def test_answers_leave_out_bookkeeping_unless_all_of_it_is_asked_for(world: Worl
     assert (len(short["evidence"]), short["evidence_total"], len(short["history"]), short["history_total"]) == (3, 6, 3, 6)
     assert short["history"][-1]["version"] == 6 and short["content"] == whole["content"]
     assert len(whole["evidence"]) == len(whole["history"]) == 6 and "evidence_total" not in whole and whole["created_at"]
+    capsys.readouterr()
     card = world("semantic_search", query="publishing to TikTok", source_filter="world")["items"][0]
+    assert "skipped" not in capsys.readouterr().err
     assert "source_path" not in card and any("publish at 4:00" in line for line in card["key_points"])
     assert any(line.startswith("Check: ") for line in card["key_points"])
 

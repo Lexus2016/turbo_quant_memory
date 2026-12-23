@@ -320,15 +320,19 @@ class Batch:
     def _keep_dates(self, given: Mapping[str, Any], element_ids: Sequence[str]) -> None:
         """A merge writes new text, so dates of the merged rules must be carried over or dropped on purpose."""
 
-        start = given.get("effective_from")
-        if start == "" or (start is not None and given.get("earlier") is not None):
+        start, earlier = given.get("effective_from"), given.get("earlier")
+        if start == "":
             return
+        named = {start, *(str(item.get("until")) for item in earlier or [] if isinstance(item, Mapping))}
         for element_id in element_ids:
-            held_from = self.content_of(element_id).get("effective_from")
-            if held_from:
+            content = self.content_of(element_id)
+            dates = [content.get("effective_from"), *(item["until"] for item in content.get("earlier", []))]
+            missing = sorted(day for day in dates if day and (start is None or earlier is None or day not in named))
+            if missing:
                 raise invalid(
-                    f"{self.elements[element_id]['key']} holds from {held_from}, and another text holds before",
-                    "Put effective_from and earlier=[{until, then}] into content, or effective_from='' to drop the dates.",
+                    f"{self.elements[element_id]['key']} changed on {', '.join(missing)}, and the merged text does not say how",
+                    "Put effective_from and earlier=[{until, then, when?, exceptions?, acceptance?, since?}] with these dates "
+                    "into content, newest first, or effective_from='' to drop all dates.",
                 )
 
     def _judge(self, name: str, op: Mapping[str, Any], evidence: list[str], trusted: bool, reason: str) -> str:
@@ -406,7 +410,10 @@ def _earlier_after(current: Mapping[str, Any], content: Mapping[str, Any]) -> li
         ended = {**changed, "until": start, "then": current["then"]}
         if old_start and not earlier:
             ended["since"] = old_start
-        return [ended, *earlier][:MAX_LIST_ITEMS]
+        periods = [ended, *earlier]
+        if len(periods) > MAX_LIST_ITEMS:  # the days of a text that no longer fits must not fall to its neighbour
+            periods[MAX_LIST_ITEMS - 1]["since"] = periods[MAX_LIST_ITEMS]["until"]
+        return periods[:MAX_LIST_ITEMS]
     kept = []
     for item, older in zip(earlier, [*earlier, None][1:], strict=True):
         first_day = item.get("since", "") if older is None else older["until"]

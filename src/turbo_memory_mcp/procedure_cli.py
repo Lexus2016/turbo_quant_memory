@@ -15,6 +15,7 @@ import signal
 import sys
 import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -223,7 +224,7 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     """One execution with every check around it: (result, detail, output, outcome). Raises Refused if not started."""
 
     from .world import runner
-    from .world.secret_guard import vault_values
+    from .world.secret_guard import mask_json, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -232,9 +233,10 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     problem = _unmet(content["preconditions"], given=given)
     if problem is not None:
         raise Refused(f"a precondition does not hold: {problem}")
+    secrets, known = _secrets(world, content["secrets"]), list(vault_values(world).values())
     outcome = runner.execute(
         procedure["code"], content["code_sha256"], given, timeout_s=content.get("timeout_s", DEFAULT_TIMEOUT_S),
-        secrets=_secrets(world, content["secrets"]), also_masked=vault_values(world).values(),
+        secrets=secrets, also_masked=known,
     )
     if outcome.unavailable:
         return RUN_UNAVAILABLE, outcome.failure or "", None, outcome
@@ -243,7 +245,10 @@ def _attempt(world: Any, procedure: Mapping[str, Any], given: Any) -> tuple[str,
     if outcome.stdout_truncated:
         return RUN_FAILED, f"the output is larger than {MAX_STREAM_BYTES // 1024} KB", None, outcome
     try:
-        output = json.loads(outcome.stdout)
+        decoded = json.loads(outcome.stdout)
+        output = mask_json(decoded, [*secrets.values(), *known])
+        if output != decoded:
+            outcome = replace(outcome, stdout=json.dumps(output, ensure_ascii=False))
     except (ValueError, RecursionError):
         return RUN_FAILED, f"stdout is not one JSON value: {outcome.stdout[:200]!r}", None, outcome
     problem = schema_error(content["output_schema"], output)
@@ -393,12 +398,16 @@ def _write_whole(path: Path, data: bytes) -> None:
     """Replace a file at once, so that a full disk cannot leave it empty."""
 
     target = path.resolve()
-    if target.exists() and not target.is_file():
-        target.write_bytes(data)  # a device or a pipe; a folder raises
+    if path.is_relative_to("/dev") or (target.exists() and not target.is_file()):
+        path.write_bytes(data)  # a device or a pipe; a folder raises
         return
+    if target.exists() and not os.access(target, os.W_OK):
+        raise PermissionError(f"{path} is read-only")
     part = target.with_name(f".{target.name}.{os.getpid()}.part")
     try:
         part.write_bytes(data)
+        if target.exists():
+            shutil.copymode(target, part)
         os.replace(part, target)
     finally:
         part.unlink(missing_ok=True)

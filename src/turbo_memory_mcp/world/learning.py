@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .brief import append_notes, applied_rules, build_brief, is_applied, rank, unlearned_corrections
+from .brief import append_notes, applied_rules, build_brief, rank, unlearned_corrections
 from .command import cli_command
 from .earlier_notes import note_lines, notes_to_learn, related_notes
 from .episodes import GOAL_FROM_CALL, is_trusted, open_episode, sweep_idle
@@ -45,7 +45,8 @@ REMINDER_TOOLS = frozenset(
     {"start_task", "record_observation", "finish_task", "get_world_element", "save_procedure", "world_model_status"}
 )
 _ATTACH_LOCK_SECONDS = 2.0
-_NAMED = "named:"
+# Marks a rule of which a session has seen the name but not the text.
+NAMED_ONLY = "named:"
 _ASK = (
     "Consolidate these finished tasks with ONE update_world_model(ops, episode_ids) call, before your final answer or "
     "between tasks. Save only what will hold next time. Prefer revise or merge; create only when nothing covers it. "
@@ -246,12 +247,11 @@ def compose_brief(
     elements = world.active_elements()
     ranked, unrelated = rank(elements, relevance_scores(world, goal) if elements else {}, goal=goal, task_type=task_type)
     given: dict[str, str] = {} if full else dict(session["given"])
-    applied = applied_rules(ranked)
+    applied = applied_rules(ranked, world.read_index(), task_type=task_type)
     # A rule that was only named counts as given while a procedure applies it. Once none does, its text is due.
-    named = {element["id"] for element in ranked if is_applied(element, applied)}
     fresh = [
         element for element in ranked if given.get(element["id"]) not in (
-            {_state_mark(element), _NAMED + _state_mark(element)} if element["id"] in named else {_state_mark(element)}
+            {_state_mark(element), NAMED_ONLY + _state_mark(element)} if element["id"] in applied else {_state_mark(element)}
         )
     ]
     corrections = [episode for episode in unlearned_corrections(world, queue) if full or episode["id"] not in given]
@@ -260,7 +260,7 @@ def compose_brief(
         applied=applied,
     )
     marks = {
-        element["id"]: (_NAMED if element["id"] in named else "") + _state_mark(element) for element in fresh
+        element["id"]: (NAMED_ONLY if element["id"] in applied else "") + _state_mark(element) for element in fresh
     }
     text, noted = append_notes(text, note_lines(notes, given), budget_tokens)
     given.update({shown_id: marks.get(shown_id, "seen") for shown_id in [*shown, *noted]})
@@ -416,6 +416,7 @@ def purge_is_due(world: WorldStore) -> bool:
 
 
 __all__ = [
+    "NAMED_ONLY",
     "attach",
     "begin_call",
     "compose_brief",

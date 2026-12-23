@@ -135,8 +135,8 @@
 | `finish_task(outcome, outcome_source, ...)` | модель мира: закрыть эпизод с оценкой |
 | `consolidation_queue(limit)` | модель мира: завершённые задачи, из которых ещё не сделаны выводы |
 | `update_world_model(ops, episode_ids)` | модель мира: применить пакет изменений целиком или никак |
-| `save_procedure(manifest, code, tests)` | модель мира: сохранить черновик процедуры |
-| `get_world_element(id, version)` | модель мира: один элемент с доказательствами и историей |
+| `save_procedure(manifest, code, tests, edits, add_tests)` | модель мира: сохранить черновик процедуры |
+| `get_world_element(id, version, full)` | модель мира: один элемент с доказательствами и историей |
 | `world_model_status(task_type)` | модель мира: метрики, устаревшие и противоречивые элементы |
 
 ## Модель Данных

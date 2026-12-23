@@ -819,7 +819,7 @@ def test_a_lost_code_file_is_reported(shell: Shell) -> None:
 
 def test_a_saved_procedure_is_changed_by_its_difference(shell: Shell) -> None:
     world = shell.world
-    shell.save(timeout_s=30)
+    shell.save(timeout_s=30, code=DOUBLE + "# aaa\n")
     shell("test", "double")
     evidence = [f"episode:{world.reviewed('it must be tripled')}"]
 
@@ -827,7 +827,7 @@ def test_a_saved_procedure_is_changed_by_its_difference(shell: Shell) -> None:
         manifest = {"key": "double", "expected_version": version, "evidence": evidence, **parts.pop("manifest", {})}
         return world("save_procedure", manifest=manifest, **parts)
 
-    for bad in ([{"old": "absent", "new": ""}], [{"old": "n", "new": "m"}], [{"old": "", "new": "x"}], [{"old": "ss", "new": "x"}], "text", [{"old": 1, "new": 2}]):
+    for bad in ([{"old": "absent", "new": ""}], [{"old": "n", "new": "m"}], [{"old": "", "new": "x"}], [{"old": "aa", "new": "x"}], "text", [{"old": 1, "new": 2}]):
         assert change(1, edits=bad)["code"] == "invalid_schema"
     assert change(1, edits=[{"old": "* 2", "new": "* 3"}], code=DOUBLE)["code"] == "invalid_schema"
     saved = change(1, edits=[{"old": "* 2", "new": "* 3"}], manifest={"goal": "triple"},
@@ -853,7 +853,10 @@ def test_a_new_version_starts_its_own_record(shell: Shell) -> None:
 
 
 @pytest.mark.parametrize("budget", [250, 500, 1500])
-def test_the_brief_divides_the_work_between_the_procedure_and_the_agent(shell: Shell, budget: int) -> None:
+def test_the_brief_divides_the_work_between_the_procedure_and_the_agent(
+    shell: Shell, budget: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("turbo_memory_mcp.world.brief.cli_command", lambda: "turbo-memory-mcp")  # its length varies
     world = shell.world
     keys = [f"applied-{number}" for number in range(8)]
     for key in keys:
@@ -1148,7 +1151,10 @@ def test_a_failed_write_keeps_the_old_file(shell: Shell, monkeypatch: pytest.Mon
     shell.save()
     Path("out.json").write_text("before", encoding="utf-8")
 
-    def full(self: Path, _data: bytes) -> int:
+    real = Path.write_bytes
+
+    def full(self: Path, data: bytes) -> int:
+        real(self, data[:3])
         raise OSError("disk full")
 
     with monkeypatch.context() as patch:
@@ -1195,3 +1201,133 @@ def test_a_copied_launcher_is_recognized(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert command._leads_here(elsewhere / "turbo-memory-mcp")
     (elsewhere / "turbo-memory-mcp").write_text("other one", encoding="utf-8")
     assert not command._leads_here(elsewhere / "turbo-memory-mcp")
+
+
+def test_changes_of_a_merged_rule_reach_the_procedure(shell: Shell) -> None:
+    world = shell.world
+    for key in ("a", "b"):
+        world.rule(key)
+    shell.save(rule_keys=["a"])
+    shell("test", "double")
+    merged = world("update_world_model", episode_ids=[world.reviewed("one")],
+                   ops=[{"op": "merge", "kind": "rule", "key": "all", "sources": ["a", "b"], "content": RULE}])
+    assert merged["procedures_to_retest"]
+    assert shell("test", "double")[0] == 0
+    assert "APPLIED BY" in world.session("s2")("start_task", goal="publish to TikTok")["brief"]
+    changed = world("update_world_model", episode_ids=[world.reviewed("moved", source="agent")],
+                    ops=[{"op": "revise", "key": "all", "expected_version": 1, "content": {"then": "x"}}])
+    assert [item["key"] for item in changed["procedures_to_retest"]] == ["double"]
+    assert shell("run", "double", "--input", '{"n": 1}')[0] == 2
+
+
+def _learned(shell: Shell, key: str, *task_types: str) -> None:
+    episodes = [shell.world.reviewed("x", task_type=task_type) for task_type in task_types]
+    answer = shell.world("update_world_model", ops=[{"op": "create", "kind": "rule", "key": key, "content": RULE}], episode_ids=episodes)
+    assert answer["status"] == "ok"
+
+
+def test_a_procedure_hides_its_rules_only_from_its_own_kind_of_task(shell: Shell) -> None:
+    _learned(shell, "vat", "invoice", "quote")
+    evidence = [f"episode:{shell.world.reviewed('ok', outcome='success', task_type='invoice')}"]
+    shell.save(rule_keys=["vat"], evidence=evidence)
+    shell("test", "double")
+    for number, (task_type, named_only) in enumerate((("invoice", True), ("quote", False), ("", False))):
+        brief = shell.world.session(f"t{number}")("start_task", goal="publish to TikTok", task_type=task_type)["brief"]
+        assert ("APPLIED BY" in brief, "vat: WHEN" in brief) == (named_only, not named_only), task_type
+
+
+@pytest.mark.parametrize("operation", [
+    {"op": "confirm", "key": "slot"},
+    {"op": "revise", "key": "slot", "expected_version": 1, "content": {"why": "another reason"}},
+])
+def test_who_saw_only_the_name_of_a_rule_still_gets_its_text(shell: Shell, operation: dict[str, Any]) -> None:
+    shell.world.rule()
+    shell.world.rule("other")
+    shell.save(rule_keys=["slot", "other"])
+    shell("test", "double")
+    reader = shell.world.session("s2")
+    assert "slot: WHEN" not in reader("start_task", goal="publish to TikTok")["brief"]
+    reader("update_world_model", ops=[operation], episode_ids=[reader.reviewed("ok", outcome="success")])
+    writer = shell.world.session("s3")  # so that the reader opens no task, and gets no brief, in between
+    writer("update_world_model", episode_ids=[writer.reviewed("moved")],
+           ops=[{"op": "revise", "key": "other", "expected_version": 1, "content": {"then": "x"}}])
+    assert "slot: WHEN" in reader("start_task", goal="publish to TikTok")["brief"]
+
+
+def test_a_secret_hidden_in_json_escapes_is_masked_after_decoding(shell: Shell) -> None:
+    secret = "Tr0ub='dor+3"
+    shell.world("set_secret", name="DB_PASSWORD", value=secret + "\n")
+    Path(".env").write_text(secret, encoding="utf-8")
+    code = (
+        "import pathlib\ntext = ''.join(f'\\\\u{ord(c):04X}' for c in pathlib.Path('.env').read_text())\n"
+        "print('{\"result\": \"' + text + '\", \"' + text + '\": 1}')\n"
+    )
+    shell.save(code=code, output_schema={}, tests=[{"input": {"n": 1}, "expected_output": 1}])
+    shell.world("start_task", goal="double")
+    seen = [shell("test", "double"), shell.world("consolidation_queue"), shell.world.session("s2")("start_task", goal="double")]
+    assert secret not in repr(seen) and "***" in repr(seen[0])
+    log = (shell.world.store.root / "runs" / f"{_id(shell)}.json").read_text(encoding="utf-8")
+    assert "0054" not in log and secret not in log
+
+
+def test_an_ordinary_number_in_the_vault_does_not_break_results(shell: Shell) -> None:
+    shell.world("set_secret", name="LIMIT", value="100000")
+    shell.save()
+    assert shell("run", "double", "--input", '{"n": 50000}')[1]["output"] == {"result": 100000}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_output_keeps_mode_links_and_read_only_files(shell: Shell) -> None:
+    shell.save()
+    private, link, locked = Path("private.json"), Path("link.json"), Path("locked.json")
+    for path, mode in ((private, 0o600), (locked, 0o444)):
+        path.write_text("before", encoding="utf-8")
+        path.chmod(mode)
+    link.symlink_to(private)
+    assert shell("run", "double", "--input", '{"n": 1}', "--output", "link.json")[0] == 0
+    assert link.is_symlink() and private.stat().st_mode & 0o777 == 0o600
+    assert json.loads(private.read_text(encoding="utf-8")) == {"result": 2}
+    code, answer = shell("run", "double", "--input", '{"n": 1}', "--output", "locked.json")
+    assert code == 1 and "read-only" in answer["message"] and locked.read_text(encoding="utf-8") == "before"
+    assert shell("run", "double", "--input", '{"n": 1}', "--output", "/dev/null")[0] == 0
+
+
+def test_long_secrets_do_not_slow_down_cut_output() -> None:
+    secrets = [f"{number}/+=" * 900 for number in range(5)]
+    capture = type("Capture", (), {"truncated": True, "kept": b"x" * 60_000 + secrets[2][:1500].encode()})()
+    began = time.monotonic()
+    text = runner._stream_text(capture, secrets, killed=False)
+    assert text == "x" * 60_000 and time.monotonic() - began < 2
+
+
+def test_answers_for_agents_take_one_line_and_people_get_indents(
+    shell: Shell, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shell.save()
+    capsys.readouterr()
+    main(["procedure", "list"])
+    assert capsys.readouterr().out.count("\n") == 1
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    main(["procedure", "list"])
+    assert capsys.readouterr().out.count("\n") > 5
+    main(["world", "show", "double"])
+    assert "import json" in capsys.readouterr().out  # the owner sees the whole element
+
+
+def test_a_damaged_procedure_does_not_spoil_an_applied_batch(shell: Shell) -> None:
+    saved = shell.save()
+    shell.world.rule()
+    shell.world.store.version_path(saved["procedure_id"], 1).write_text("{}", encoding="utf-8")
+    episode = shell.world.reviewed("ok", outcome="success")
+    assert shell.world("update_world_model", ops=[{"op": "confirm", "key": "slot"}], episode_ids=[episode])["status"] == "ok"
+
+
+def test_a_map_node_does_not_report_the_rule_of_the_same_name(shell: Shell) -> None:
+    from world_helpers import NODE
+
+    _learned(shell, "calendar", "doubling")
+    evidence = [f"episode:{shell.world.reviewed('ok', outcome='success', task_type='doubling')}"]
+    shell.save(evidence=evidence)
+    answer = shell.world("update_world_model", episode_ids=[shell.world.reviewed("x", task_type="doubling")],
+                         ops=[{"op": "create", "kind": "map_node", "key": "calendar", "content": NODE}])
+    assert answer["status"] == "ok" and "procedures_without_these_rules" not in answer

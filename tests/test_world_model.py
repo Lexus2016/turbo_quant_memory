@@ -152,7 +152,7 @@ def test_a_dated_change_keeps_the_old_text_for_earlier_work(world: World) -> Non
 
     revise(1, then="charge 8.5 percent", effective_from="2026-08-01")
     revise(2, then="charge 9.125 percent", effective_from="2026-10-01")
-    expected = ("charge 9.125 percent [for work dated from 2026-10-01; dated before 2026-10-01: charge 8.5 percent; "
+    expected = ("charge 9.125 percent [for work dated from 2026-10-01; dated from 2026-08-01 to before 2026-10-01: charge 8.5 percent; "
                 "dated before 2026-08-01: charge 9.5 percent]")
     for budget in (1500, 150):
         brief = world.session(f"b{budget}")("start_task", goal="taxing an invoice", budget_tokens=budget)["brief"]
@@ -208,7 +208,7 @@ def test_every_earlier_period_keeps_its_own_condition_and_exceptions(world: Worl
               ops=[{"op": "revise", "key": "tax", "expected_version": version, "content": content}])
     brief = world.session("s2")("start_task", goal="taxing clients")["brief"]
     assert ("WHEN taxing all clients THEN charge 8.5 [for work dated from 2026-10-01"
-            "; dated before 2026-10-01: when taxing retail clients: charge 8.5 (except contract K7)"
+            "; dated from 2026-08-01 to before 2026-10-01: when taxing retail clients: charge 8.5 (except contract K7)"
             "; dated before 2026-08-01: when taxing retail clients: charge 9.5 (except contract K7)]") in brief
 
 
@@ -252,8 +252,18 @@ def test_random_histories_give_every_day_the_text_that_held_then(seed: int) -> N
             assert _rule_on(content, day) == next((item for first, item in reversed(history) if first <= day), None), (step, day)
 
 
-@pytest.mark.parametrize("dates", [
-    {"earlier": [{"until": "2026-09-01", "then": "A"}]},
+def test_a_text_beyond_the_limit_leaves_its_days_empty() -> None:
+    from turbo_memory_mcp.world.ops import _earlier_after
+
+    content = schema.validate_content("rule", RULE)
+    for step in range(schema.MAX_LIST_ITEMS + 5):
+        day = f"{2000 + step}-01-01"
+        checked = schema.validate_content("rule", {**content, "then": f"t{step}", "effective_from": day, "earlier": []})
+        content = schema.validate_content("rule", {**checked, "earlier": _earlier_after(content, checked)})
+    assert len(content["earlier"]) == schema.MAX_LIST_ITEMS and content["earlier"][-1]["since"] == "2004-01-01"
+
+
+@pytest.mark.parametrize("dates", [    {"earlier": [{"until": "2026-09-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-11-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-09-01", "then": "A"}]},
     {"effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "A"}, {"until": "2026-10-01", "then": "B"}]},
@@ -270,10 +280,11 @@ def test_a_merge_does_not_drop_dates_in_silence(world: World) -> None:
     op = {"op": "merge", "kind": "rule", "key": "all", "sources": ["tax", "other"], "content": RULE}
     episode = world.reviewed("one table")
     assert world("update_world_model", ops=[op], episode_ids=[episode])["code"] == "invalid_schema"
-    for silent in ({"effective_from": None}, {"effective_from": "2026-05-01"}):
+    half = {"effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "B"}]}  # says nothing of September
+    for silent in ({"effective_from": None}, {"effective_from": "2026-05-01"}, half):
         answer = world("update_world_model", ops=[{**op, "content": {**RULE, **silent}}], episode_ids=[episode])
         assert answer["code"] == "invalid_schema"
-    content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "B"}]}
+    content = {**RULE, "effective_from": "2026-10-01", "earlier": [{"until": "2026-10-01", "then": "B"}, {"until": "2026-09-01", "then": "A"}]}
     assert world("update_world_model", ops=[{**op, "content": content}], episode_ids=[episode])["status"] == "ok"
 
 

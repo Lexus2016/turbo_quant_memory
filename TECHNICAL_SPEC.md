@@ -135,8 +135,8 @@ The server should reduce repeated token usage by:
 | `finish_task(outcome, outcome_source, ...)` | world model: close an episode with a verdict |
 | `consolidation_queue(limit)` | world model: finished tasks not learned from yet |
 | `update_world_model(ops, episode_ids)` | world model: apply a batch of changes, all or none |
-| `save_procedure(manifest, code, tests)` | world model: store a draft procedure |
-| `get_world_element(id, version)` | world model: one element with evidence and history |
+| `save_procedure(manifest, code, tests, edits, add_tests)` | world model: store a draft procedure |
+| `get_world_element(id, version, full)` | world model: one element with evidence and history |
 | `world_model_status(task_type)` | world model: metrics, stale and contradicted elements |
 
 ## Data Model

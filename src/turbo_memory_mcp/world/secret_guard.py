@@ -22,6 +22,7 @@ _ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 # holds it would stop learning, so only values that cannot be a word are looked for.
 _MIN_VAULT_CHARS = 6
 _WORD_CHARS = 16
+_MIN_DIGITS = 8  # a shorter number, such as 100000, turns up in ordinary data
 _WORDS_RE = re.compile(r"[^\W\d_]+(?:[-_. ][^\W\d_]+)*(?:[-_.]\d{1,2})?")  # postgres, us-east-1
 _CREDENTIAL_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -51,6 +52,7 @@ def _escaped(text: str) -> set[str]:
 def secret_forms(value: str) -> set[str]:
     """The ways a program is likely to print a value: raw, escaped up to three times, base64 and hex."""
 
+    value = value.strip()  # a value stored from a file often ends in a line break that no text repeats
     if not value:
         return set()
     raw = value.encode("utf-8")
@@ -73,10 +75,33 @@ def secret_forms(value: str) -> set[str]:
 def mask(text: str, secrets: Iterable[str]) -> str:
     """Replace every form of every secret, longest first so that no part of one is left behind."""
 
-    forms = {form for value in secrets for form in secret_forms(value)}
-    for form in sorted(forms, key=len, reverse=True):
+    return _replace(text, _longest_first(secrets))
+
+
+def mask_json(value: Any, secrets: Iterable[str]) -> Any:
+    """Mask decoded JSON too: any character may be written as ``\\uXXXX``, which hides a secret from ``mask``."""
+
+    return _mask_node(value, _longest_first(secrets))
+
+
+def _longest_first(secrets: Iterable[str]) -> list[str]:
+    return sorted({form for value in secrets for form in secret_forms(value)}, key=len, reverse=True)
+
+
+def _replace(text: str, forms: Sequence[str]) -> str:
+    for form in forms:
         text = text.replace(form, MASK)
     return text
+
+
+def _mask_node(node: Any, forms: Sequence[str]) -> Any:
+    if isinstance(node, str):
+        return _replace(node, forms)
+    if isinstance(node, Mapping):
+        return {_replace(str(name), forms): _mask_node(item, forms) for name, item in node.items()}
+    if isinstance(node, list):
+        return [_mask_node(item, forms) for item in node]
+    return node
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -127,8 +152,14 @@ def vault_values(world: WorldStore) -> dict[str, str]:
         return {}
     return {
         name: value for name, value in values.items()
-        if len(value) >= (_WORD_CHARS if _WORDS_RE.fullmatch(value) else _MIN_VAULT_CHARS)
+        if len(value.strip()) >= _least_length(value.strip())
     }
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "secret_forms", "vault_values"]
+def _least_length(value: str) -> int:
+    if _WORDS_RE.fullmatch(value):
+        return _WORD_CHARS
+    return _MIN_DIGITS if value.isdigit() else _MIN_VAULT_CHARS
+
+
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "secret_forms", "vault_values"]

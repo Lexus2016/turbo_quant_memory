@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .episodes import mark_used, set_status
+from .episodes import followed_rule, mark_used, set_status
 from .ops import Batch, ensure_key_is_free, version_conflict
 from .schema import (
     CONFIRMED,
@@ -247,8 +247,9 @@ def basis_of(elements: Mapping[str, Mapping[str, Any]], element_id: str, content
 
     rules = {}
     for rule_key in content["rule_keys"]:
-        rule = elements.get(element_id_for(KIND_RULE, rule_key))
-        rules[rule_key] = None if rule is None else [rule["version"], rule["status"]]
+        rule_id = followed_rule(elements, rule_key)
+        rule = elements.get(rule_id)
+        rules[rule_key] = None if rule is None else [rule_id, rule["version"], rule["status"]]
     return sha256_hex(canonical_json([elements[element_id]["version"], rules]).encode("utf-8"))
 
 
@@ -275,10 +276,11 @@ def rules_left_out(elements: Mapping[str, Mapping[str, Any]], element_id: str, c
     """Confirmed rules learned from the same type of tasks that the procedure does not list."""
 
     task_types = set(elements[element_id]["task_types"])
+    applied = {followed_rule(elements, rule_key) for rule_key in content["rule_keys"]}
     return sorted(
-        entry["key"] for entry in elements.values()
+        entry["key"] for rule_id, entry in elements.items()
         if entry["kind"] == KIND_RULE and entry["status"] == CONFIRMED
-        and task_types & set(entry["task_types"]) and entry["key"] not in content["rule_keys"]
+        and task_types & set(entry["task_types"]) and rule_id not in applied
     )
 
 
