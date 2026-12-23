@@ -282,7 +282,7 @@ def attach(
         if session["open_episode"] in queue["open"]:
             queue["open"][session["open_episode"]] = stamp()
         elif opens and carries:
-            goal = _safe_goal(kwargs.get("query") or kwargs.get("title") or "")
+            goal = _safe_goal(world, kwargs.get("query") or kwargs.get("title") or "")
             text, facts = compose_brief(
                 world, queue, session, goal=goal, task_type="", budget_tokens=DEFAULT_BUDGET_TOKENS, full=False,
             )
@@ -328,11 +328,11 @@ def _add_reminder(
         session["due_at_call"] = session["calls"]
 
 
-def _safe_goal(text: Any) -> str:
+def _safe_goal(world: WorldStore, text: Any) -> str:
     """The goal of a task nobody named, from the call that opened it; empty if it holds a credential."""
 
     try:
-        ensure_no_secrets(str(text))  # before the cut, which could leave most of a credential unrecognized
+        ensure_no_secrets(world, str(text))  # before the cut, which could leave most of a credential unrecognized
     except WorldError:
         return ""
     return _clip(str(text), 600)

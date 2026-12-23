@@ -1,17 +1,26 @@
-"""Refuse payloads that carry a recognizable credential: the world model must never hold one.
-
-The check knows the shapes of common credentials. It does not read the secrets
-vault, so an unremarkable password pasted into a rule is not recognized here.
-"""
+"""Keep secrets out of the world model: refuse payloads that carry one, mask one in a program's output."""
 
 from __future__ import annotations
 
+import base64
+import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, quote_plus
 
 from .schema import ERR_SECRET_IN_PAYLOAD, WorldError
 
+if TYPE_CHECKING:
+    from .store import WorldStore
+
+MASK = "***"
+_MIN_FORM_CHARS = 4
+_ESCAPE_RE = re.compile("%[0-9A-F]{2}")
+# A stored value such as "postgres" or "admin" is also an ordinary word. Refusing every text that
+# holds it would stop learning, so only values that cannot be a word are looked for.
+_MIN_VAULT_CHARS = 6
+_WORD_CHARS = 16
 _CREDENTIAL_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|\b(?:sk|rk|pk)[-_](?:live|test|ant|proj)[-_][A-Za-z0-9_-]{16,}"
@@ -19,6 +28,38 @@ _CREDENTIAL_RE = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}\b"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
 )
+
+
+def secret_forms(value: str) -> set[str]:
+    """The ways a program is likely to print a value: raw, quoted, URL-encoded, base64 and hex."""
+
+    raw = value.encode("utf-8")
+    once = json.dumps(value)[1:-1]
+    forms = {
+        value, once, json.dumps(once)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
+        repr(raw)[2:-1], raw.hex(), raw.hex().upper(),
+    }
+    for encoded in (quote(value, safe=""), quote(value), quote_plus(value), quote_plus(value, safe="/")):
+        forms.update({encoded, _ESCAPE_RE.sub(lambda match: match.group(0).lower(), encoded)})
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        text = encode(raw).decode("ascii")
+        forms.update({text, text.rstrip("=")})
+        # Inside a longer text, such as "user:password", the same bytes encode differently at each of
+        # three offsets. These are the characters that depend on nothing but the secret.
+        for offset in range(3):
+            shifted = encode(b"\0" * offset + raw).decode("ascii").rstrip("=")
+            whole = (offset + len(raw)) * 8 // 6
+            forms.add(shifted[-(-offset * 8 // 6):whole])
+    return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
+
+
+def mask(text: str, secrets: Iterable[str]) -> str:
+    """Replace every form of every secret, longest first so that no part of one is left behind."""
+
+    forms = {form for value in secrets for form in secret_forms(value)}
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, MASK)
+    return text
 
 
 def _strings(value: Any) -> Iterator[str]:
@@ -33,15 +74,40 @@ def _strings(value: Any) -> Iterator[str]:
             yield from _strings(item)
 
 
-def ensure_no_secrets(payload: Any) -> None:
-    """Raise ``secret_in_payload`` when any string in the payload has the shape of a credential."""
+def ensure_no_secrets(world: WorldStore, payload: Any) -> None:
+    """Raise ``secret_in_payload`` when a string holds a well-known credential or a value from the project's vault."""
 
-    if any(_CREDENTIAL_RE.search(text) for text in _strings(payload)):
-        raise WorldError(
-            ERR_SECRET_IN_PAYLOAD,
-            "the payload contains a credential",
-            "Remove the value. Store it with set_secret and refer to it by name (procedure manifest: secrets[]).",
-        )
+    texts = list(_strings(payload))
+    if any(_CREDENTIAL_RE.search(text) for text in texts):
+        raise _refusal("a credential")
+    for name, value in _vault_values(world).items():
+        if any(mask(text, [value]) != text for text in texts):
+            raise _refusal(f"the value of the secret {name!r}")
 
 
-__all__ = ["ensure_no_secrets"]
+def _refusal(what: str) -> WorldError:
+    return WorldError(
+        ERR_SECRET_IN_PAYLOAD, f"the payload contains {what}",
+        "Remove the value. Store it with set_secret and refer to it by name (procedure manifest: secrets[]).",
+    )
+
+
+def _vault_values(world: WorldStore) -> dict[str, str]:
+    """Distinctive vault values, read for one comparison and not kept."""
+
+    from ..secrets import SecretsStore
+
+    vault = SecretsStore(world.memory.storage_root, world.memory.project.project_id)
+    try:
+        values = vault.values()
+    except Exception:
+        # A locked vault cannot be compared with. The check of shapes has run, and refusing
+        # every write until the key is back would stop all learning.
+        return {}
+    return {
+        name: value for name, value in values.items()
+        if len(value) >= (_WORD_CHARS if value.isalpha() else _MIN_VAULT_CHARS)
+    }
+
+
+__all__ = ["MASK", "ensure_no_secrets", "mask", "secret_forms"]

@@ -378,6 +378,15 @@ class SecretsStore:
         entry = self._load(key, mode)["entries"].get(name)
         return entry["value"] if entry else None
 
+    def values(self) -> dict[str, str]:
+        """Every stored value by name, to check that a text holds none of them. Never return them to a caller."""
+        if not self.vault_path.exists():
+            return {}
+        key, mode = resolve_master_key(
+            self.project_id, allow_bootstrap=False, salt=self._salt_from_meta()
+        )
+        return {name: entry["value"] for name, entry in self._load(key, mode)["entries"].items()}
+
     def list_names(self) -> list[str]:
         if not self.vault_path.exists():
             return []

@@ -305,6 +305,48 @@ def _id(shell: Shell) -> str:
     return str(shell.world("get_world_element", id="double")["element"]["id"])
 
 
+@pytest.mark.parametrize("form", [str, repr, lambda value: value.encode().hex()])
+def test_a_vault_value_is_refused_in_every_write(shell: Shell, form: Any) -> None:
+    import base64
+
+    world, secret = shell.world, "Tr0ub4dor&3"
+    world.rule()
+    world("set_secret", name="DB_PASSWORD", value=secret)
+    world("set_secret", name="DB_USER", value="postgres")
+    episode = world.reviewed("fine, postgres is slow")  # an ordinary word stays usable
+    text = f"log in with {form(secret)}"
+    world("start_task", goal="next")
+    refused = [
+        world("start_task", goal=text),
+        world("record_observation", expected="a", actual=text),
+        world("finish_task", outcome="failure", outcome_source="human", feedback=text),
+        world("update_world_model", episode_ids=[episode],
+              ops=[{"op": "revise", "key": "slot", "expected_version": 1, "content": {"then": text}}]),
+        shell.save(code=f"print({text!r})\n"),
+        shell.save(code=f"TOKEN = {base64.b64encode(secret.encode()).decode()!r}\n"),
+    ]
+    for answer in refused:
+        assert answer["code"] == "secret_in_payload" and "DB_PASSWORD" in answer["message"]
+        assert secret not in json.dumps(answer)
+    world.session("s2")("semantic_search", query=text)
+    for path in world.store.root.rglob("*"):
+        assert not path.is_file() or not any(part.encode() in path.read_bytes() for part in (secret, form(secret)))
+
+
+def test_a_locked_vault_does_not_stop_learning(shell: Shell, monkeypatch: pytest.MonkeyPatch) -> None:
+    shell.world("set_secret", name="DB_PASSWORD", value="Tr0ub4dor&3")
+    monkeypatch.setenv("TQMEMORY_SECRETS_PASSPHRASE", "another-passphrase")
+    assert shell.world.rule()["status"] == "confirmed"
+
+
+def test_code_edited_on_disk_may_not_hold_a_secret(shell: Shell) -> None:
+    saved = shell.save()
+    shell.world("set_secret", name="DB_PASSWORD", value="Tr0ub4dor&3")
+    path = shell.world.store.code_path(saved["procedure_id"], 1)
+    path.write_text(DOUBLE + "# Tr0ub4dor&3\n", encoding="utf-8")
+    assert shell("test", "double")[1]["code"] == "secret_in_payload"
+
+
 def test_a_missing_secret_stops_the_run_before_it_starts(shell: Shell) -> None:
     shell.save(secrets=["ABSENT"])
     code, refused = shell("test", "double")

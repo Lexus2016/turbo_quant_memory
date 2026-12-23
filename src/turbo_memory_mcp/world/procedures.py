@@ -39,6 +39,7 @@ from .schema import (
     text_field,
     validate_content,
 )
+from .secret_guard import ensure_no_secrets
 from .store import WorldStore, canonical_json, enqueue, sha256_hex, stamp
 
 _MANIFEST_EXTRAS = ("key", "evidence", "expected_version")
@@ -176,6 +177,7 @@ def adopt_edited_code(world: WorldStore, element_id: str) -> Batch | None:
     except ValueError as exc:
         raise invalid(f"the edited files are not readable: {exc}") from None
     cases = check_tests(raw_cases)
+    ensure_no_secrets(world, [source, cases])
     updated = {
         **content, "code_sha256": sha256_hex(check_code(source).encode("utf-8")),
         "tests_sha256": sha256_hex(canonical_json(cases).encode("utf-8")),

@@ -124,7 +124,7 @@ def start_task_impl(
         text = " ".join(str(goal or "").split())[:_MAX_GOAL_CHARS] if hook else text_field(goal, "goal")
         kind = text_field(task_type, "task_type", required=False).lower()
         budget = _limit(budget_tokens, "budget_tokens", MIN_BUDGET_TOKENS, MAX_BUDGET_TOKENS)
-        ensure_no_secrets([str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
+        ensure_no_secrets(world, [str(goal or ""), kind])  # the whole goal: a cut could hide most of a credential
         notes = related_notes(world, text)  # searched before the lock: other sessions must not wait for it
         with world.lock():
             world.read_index()  # a damaged model is refused here, before an episode is opened
@@ -188,7 +188,7 @@ def record_observation_impl(
     world = _world(cwd, environ)
 
     def action() -> dict[str, Any]:
-        ensure_no_secrets([expected, actual])
+        ensure_no_secrets(world, [expected, actual])
         with world.lock():
             queue = world.read_queue()
             session = world.read_session(str(context["session"]))
@@ -212,7 +212,7 @@ def finish_task_impl(
     world = _world(cwd, environ)
 
     def action() -> dict[str, Any]:
-        ensure_no_secrets([feedback, usage, steps])
+        ensure_no_secrets(world, [feedback, usage, steps])
         with world.lock():
             session = world.read_session(str(context["session"]))
             queue = world.read_queue()
@@ -309,7 +309,7 @@ def update_world_model_impl(
         if len(ops) > MAX_LIST_ITEMS:
             raise invalid(f"a batch holds at most {MAX_LIST_ITEMS} operations")
         cited = [str(item).strip() for item in ([episode_ids] if isinstance(episode_ids, str) else episode_ids or [])]
-        ensure_no_secrets(list(ops))
+        ensure_no_secrets(world, list(ops))
         with world.lock():
             for episode_id in cited:
                 world.read_episode(episode_id)
@@ -368,7 +368,7 @@ def save_procedure_impl(
     world = _world(cwd, environ)
 
     def action() -> dict[str, Any]:
-        ensure_no_secrets([manifest, code, tests])
+        ensure_no_secrets(world, [manifest, code, tests])
         with world.lock():
             batch, element_id = procedures.save(world, manifest, code, tests)
             batch.commit()
@@ -393,7 +393,8 @@ def adopt_procedure_impl(id: str, *, cwd: Any = None, environ: Any = None) -> di
 
     def action() -> dict[str, Any]:
         with world.lock():
-            batch = procedures.adopt_edited_code(world, world.resolve(world.read_index(), id, prefer=KIND_PROCEDURE))
+            element_id = world.resolve(world.read_index(), id, prefer=KIND_PROCEDURE)
+            batch = procedures.adopt_edited_code(world, element_id)
             if batch is not None:
                 batch.commit()
         return {"adopted": batch is not None}

@@ -7,10 +7,8 @@ output is kept, and that nothing it started outlives it.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -18,22 +16,19 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import quote, quote_plus
 
 from .schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES
+from .secret_guard import MASK, mask, secret_forms
 from .store import sha256_hex
 
-MASK = "***"
 _CHUNK = 65_536
 _TREE_POLL_SECONDS = 0.2
 _KILL_GRACE_SECONDS = 1.0
 _KILL_ROUNDS = 20
-_MIN_FORM_CHARS = 4
-_ESCAPE_RE = re.compile("%[0-9A-F]{2}")
 _LOCALE_NAMES = ("LANG", "LANGUAGE")
 # Windows cannot start a process without the first two; the others are its HOME.
 _WINDOWS_NAMES = ("SYSTEMROOT", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
@@ -60,38 +55,6 @@ def child_environment(secrets: Mapping[str, str], environ: Mapping[str, str] | N
     if sys.platform == "win32":
         names.extend(_WINDOWS_NAMES)
     return {**{name: source[name] for name in names if name in source}, **secrets}
-
-
-def _secret_forms(value: str) -> set[str]:
-    """The ways a program is likely to print a value: raw, quoted, URL-encoded, base64 and hex."""
-
-    raw = value.encode("utf-8")
-    once = json.dumps(value)[1:-1]
-    forms = {
-        value, once, json.dumps(once)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
-        repr(raw)[2:-1], raw.hex(), raw.hex().upper(),
-    }
-    for encoded in (quote(value, safe=""), quote(value), quote_plus(value), quote_plus(value, safe="/")):
-        forms.update({encoded, _ESCAPE_RE.sub(lambda match: match.group(0).lower(), encoded)})
-    for encode in (base64.b64encode, base64.urlsafe_b64encode):
-        text = encode(raw).decode("ascii")
-        forms.update({text, text.rstrip("=")})
-        # Inside a longer text, such as "user:password", the same bytes encode differently at each of
-        # three offsets. These are the characters that depend on nothing but the secret.
-        for offset in range(3):
-            shifted = encode(b"\0" * offset + raw).decode("ascii").rstrip("=")
-            whole = (offset + len(raw)) * 8 // 6
-            forms.add(shifted[-(-offset * 8 // 6):whole])
-    return {form for form in forms if len(form) >= min(len(value), _MIN_FORM_CHARS)}
-
-
-def mask(text: str, secrets: Iterable[str]) -> str:
-    """Replace every form of every secret, longest first so that no part of one is left behind."""
-
-    forms = {form for value in secrets for form in _secret_forms(value)}
-    for form in sorted(forms, key=len, reverse=True):
-        text = text.replace(form, MASK)
-    return text
 
 
 class _Capture(threading.Thread):
@@ -130,7 +93,7 @@ def _without_partial_secret(text: str, secrets: Sequence[str]) -> str:
     """Drop an ending that is the beginning of a secret: the capture stopped inside it, so mask() missed it."""
 
     longest = 0
-    for form in {form for value in secrets for form in _secret_forms(value)}:
+    for form in {form for value in secrets for form in secret_forms(value)}:
         for size in range(min(len(form) - 1, len(text)), longest, -1):
             if text.endswith(form[:size]):
                 longest = size
