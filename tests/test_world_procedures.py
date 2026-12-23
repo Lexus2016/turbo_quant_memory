@@ -18,7 +18,7 @@ from turbo_memory_mcp import mcp_world, procedure_cli
 from turbo_memory_mcp.cli import main
 from turbo_memory_mcp.world import procedures, runner
 from turbo_memory_mcp.world.schema import EXIT_SERVICE_UNAVAILABLE, MAX_STREAM_BYTES, estimate_tokens
-from turbo_memory_mcp.world.secret_guard import masked_answer, secret_parts
+from turbo_memory_mcp.world.secret_guard import masked_answer, masker_for, secret_parts
 from turbo_memory_mcp.world.store import sha256_hex
 
 DOUBLE = "import json, sys\nvalue = json.load(sys.stdin)\nprint(json.dumps({'result': value['n'] * 2}))\n"
@@ -1676,6 +1676,37 @@ def test_a_test_may_mix_masked_and_real_values(shell: Shell) -> None:
     assert shell("test", "double")[0] == 0 and shell.status() == "verified"
     Path("TWO").write_text("robot@studio-77.example", encoding="utf-8")  # another secret, masked just the same
     assert shell("test", "double")[0] == 1
+
+
+ONE, TWO = "robot@studio-77.example", "gx7-made-up-Kq20vLm93Zt"
+
+
+@pytest.mark.parametrize(("answer", "expected", "same"), [
+    (f"from {ONE} to {TWO}!", f"from *** to {TWO}!", True),
+    (f"from {ONE} to {TWO}!", f"from {ONE} to ***!", True),
+    (f"from {ONE} to {TWO}!", "from *** to ***!", True),
+    (f"from {ONE} to {TWO}!", f"from *** to {ONE}!", False),  # the other secret, masked just the same
+    (f"from {ONE} to {TWO}!", f"from *** to {TWO}", False),
+    (f"from someone to {TWO}!", f"from *** to {TWO}!", False),  # the mask must stand for a secret
+    (f"{ONE}", f"***{ONE}", False),
+    (f"from {ONE}", "from ", False),  # only the beginning
+    ({ONE: 1, "b": TWO}, {"***": 1, "b": TWO}, True),
+    ({ONE: 1, "b": TWO}, {ONE: 1, "b": "***"}, True),
+    ({ONE: 1, "b": TWO}, {"***": 2, "b": TWO}, False),
+    ({ONE: 1, TWO: 2}, {"***": 2}, False),  # two names would fall into one
+    ([ONE, True], ["***", 1], False),
+])
+def test_an_expected_answer_may_mask_any_of_its_secrets(answer: Any, expected: Any, same: bool) -> None:
+    assert procedure_cli._as_expected(answer, expected, masker_for(answer, [ONE, TWO])) is same
+
+
+def test_comparing_a_long_masked_answer_is_quick() -> None:
+    secrets = [f"value-{number}-/+=&{number * 7919}'x" for number in range(40)]
+    answer = [{"id": number, "text": f"row {secrets[number % 40]}"} for number in range(1500)]
+    expected = [{"id": number, "text": "row ***"} for number in range(1500)]
+    began = time.process_time()
+    assert procedure_cli._as_expected(answer, expected, masker_for(answer, secrets))
+    assert time.process_time() - began < 3
 
 
 def test_a_secret_number_can_be_expected_as_a_mask(shell: Shell) -> None:

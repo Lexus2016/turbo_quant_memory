@@ -14,7 +14,7 @@ import shutil
 import signal
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -229,7 +229,7 @@ def _attempt(
     """
 
     from .world import runner
-    from .world.secret_guard import mask, masked_answer, secret_parts, vault_values
+    from .world.secret_guard import mask, masked_answer, masker_for, secret_parts, vault_values
 
     content = procedure["content"]
     problem = schema_error(content["input_schema"], given)
@@ -269,25 +269,47 @@ def _attempt(
         return RUN_FAILED, f"a postcondition does not hold: {problem}", output, outcome
     if case is not None:
         expected = case["expected_output"]
-        if not _same_json(output, expected) and not _as_expected(decoded, expected, values):
+        if not _same_json(output, expected) and not _as_expected(decoded, expected, masker_for(decoded, values)):
             shown = masked_answer(json.dumps(expected), values)[1]
             return RUN_FAILED, f"expected {_short_json(shown)}, got {_short_json(output)}", output, outcome
     return RUN_OK, "", output, outcome
 
 
-def _as_expected(answer: Any, expected: Any, secrets: Sequence[str]) -> bool:
+def _as_expected(answer: Any, expected: Any, hidden: Callable[[Any], Any]) -> bool:
     """Whether the real answer is the expected one, where a test may name a secret value as it is or masked.
 
     Two masked texts are never compared: they could hide two different secrets.
     """
 
-    from .world.secret_guard import mask_json
+    if isinstance(answer, Mapping) and isinstance(expected, Mapping):
+        named = {name if name in expected else hidden(name): item for name, item in answer.items()}
+        return len(named) == len(answer) and named.keys() == expected.keys() and all(
+            _as_expected(item, expected[name], hidden) for name, item in named.items()
+        )
+    if isinstance(answer, list) and isinstance(expected, list):
+        return len(answer) == len(expected) and all(
+            _as_expected(item, wanted, hidden) for item, wanted in zip(answer, expected, strict=True)
+        )
+    if _same_json(answer, expected) or _same_json(hidden(answer), expected):
+        return True
+    return isinstance(answer, str) and isinstance(expected, str) and _fills_masks(answer, expected, hidden)
 
-    if isinstance(answer, Mapping) and isinstance(expected, Mapping) and answer.keys() == expected.keys():
-        return all(_as_expected(item, expected[name], secrets) for name, item in answer.items())
-    if isinstance(answer, list) and isinstance(expected, list) and len(answer) == len(expected):
-        return all(_as_expected(item, wanted, secrets) for item, wanted in zip(answer, expected, strict=True))
-    return _same_json(answer, expected) or _same_json(mask_json(answer, secrets), expected)
+
+def _fills_masks(answer: str, expected: str, hidden: Callable[[Any], Any]) -> bool:
+    """Whether ``answer`` is ``expected`` with a whole secret in the place of every mask."""
+
+    from .world.secret_guard import MASK
+
+    first, *rest = expected.split(MASK)
+    if not rest or not answer.startswith(first):
+        return False
+    cursor = len(first)
+    for number, text in enumerate(rest, start=1):
+        end = len(answer) - len(text) if number == len(rest) else answer.find(text, cursor + 1)
+        if end <= cursor or not answer.endswith(text, cursor, end + len(text)) or hidden(answer[cursor:end]) != MASK:
+            return False
+        cursor = end + len(text)
+    return True
 
 
 def _short_json(value: Any) -> str:

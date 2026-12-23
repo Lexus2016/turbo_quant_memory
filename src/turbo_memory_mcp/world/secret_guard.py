@@ -6,7 +6,7 @@ import base64
 import html
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from html.entities import html5
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
@@ -259,11 +259,18 @@ def mask(text: str, secrets: Iterable[str]) -> str:
 def mask_json(value: Any, secrets: Iterable[str]) -> Any:
     """Mask decoded JSON: names, texts, numbers, and any part that is itself a secret stored as JSON."""
 
+    return masker_for(value, secrets)(value)
+
+
+def masker_for(value: Any, secrets: Iterable[str]) -> Callable[[Any], Any]:
+    """A function that masks any part of ``value``: what to look for is worked out once for all of them."""
+
     values = list(secrets)
     parsed = [item for item, piece in map(_json_of, values) if not piece and item is not None and not isinstance(item, bool)]
     # An answer has many small texts, so look first at all of them together for the few forms that occur.
     whole = "\0".join(_strings(value))
-    return _mask_node(value, *_present(whole, *_wanted(values)), parsed)
+    forms, plain = _present(whole, *_wanted(values))
+    return lambda node: _mask_node(node, forms, plain, parsed)
 
 
 def _present(text: str, forms: Sequence[str], plain: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -398,4 +405,4 @@ def _least_length(value: str) -> int:
     return _MIN_VAULT_CHARS
 
 
-__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "masked_answer", "plain_secrets", "plain_view", "secret_forms", "secret_parts", "vault_values"]
+__all__ = ["MASK", "ensure_no_secrets", "mask", "mask_json", "masked_answer", "masker_for", "plain_secrets", "plain_view", "secret_forms", "secret_parts", "vault_values"]
