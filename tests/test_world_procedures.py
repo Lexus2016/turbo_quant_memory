@@ -1590,7 +1590,8 @@ KEY_LIKE = (
 ORDINARY = (
     "deploy42", "orders_v2", "studio-prod-4417", "fluid-axis-428913-k3", "us-gov-west-1", "read-only-db-a", "2026-12-31",
     "2026-12-01T10:20:30Z", "@studio", "@studio_news", "@studio/ui", "#deployments", "O'Reilly Media", "root@localhost",
-    "Jane@Example.COM", "postgresql://db.example.com:5432/orders?sslmode=require", "smtp://robot@studio.example", "00:1b:44:11:3a:b7",
+    "Jane@Example.COM", "postgresql://db.example.com:5432/orders?sslmode=require", "smtp://robot@studio.example", "https://x.example/x509/svc%40p.iam.gserviceaccount.com",
+    "00:1b:44:11:3a:b7",
     "mongodb+srv://cluster0.ab1cd.mongodb.net/?retryWrites=true&w=majority", "2026-12-01 10:20:30.123+02:00", "192.168.100.12", "10.0.0.5:5432", "fe80::1", "db.internal.example.com:5432",
     "robot-77@studio.example", "https://oauth2.googleapis.com/token", "service_account", "SCRAM-SHA-256", "TLSv1.2", "m5.2xlarge",
     "utf8mb4_unicode_ci", "PostgreSQL", "arn:aws:rds:eu-west-1:123456789012:db:orders", "/etc/ssl/certs/ca.pem", "Головний сервер",
@@ -1651,6 +1652,8 @@ PART = "Qm7x-made-up-91"
     (f"postgres://svc-reports:{PART}@db.example.com:5432/orders?sslmode=require", {PART}),
     ("mysql://svc:Qm7%2Fup%4091@db/x", {"Qm7%2Fup%4091", "Qm7/up@91"}),
     ("mysql://svc:P@ssw0rd!x@db/x", {"P@ssw0rd!x"}),
+    ("mysql://svc:sunshine@db.example.com/x", {"sunshine"}),
+    (json.dumps({"url": "mysql://svc:sunshine@db.example.com/x"}), {"sunshine", "mysql://svc:sunshine@db.example.com/x"}),
     (f"redis://:{PART}@cache:6379/0", {PART}),
     (f"https://{PART}@git.example.com/r.git", {PART}),
     (f"https://api.example.com/v1?api_key={PART}&region=eu-west-1", {PART}),

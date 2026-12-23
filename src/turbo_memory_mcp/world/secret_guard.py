@@ -43,7 +43,6 @@ _KEY_SHAPE_RE = re.compile(
     r"|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){7,}"
 )
 _LOGIN_RE = re.compile(r"://([^\s/?#@:]*)(?::([^\s/?#]*))?@")
-_LOGIN_WITH_PASSWORD_RE = re.compile(r"://[^\s/?#@]*:[^\s/?#]*@")
 _PAIR_RE = re.compile(r"""(?<![\w.-])([\w.-]+)[ \t]*(?:=|:[ \t])[ \t]*("[^"\n]*"|'[^'\n]*'|[^\s;&,"']+)""")
 _SEPARATORS_RE = re.compile("[-_./:, '\u2019&()]+")
 # A piece of an ordinary name: deploy42, 2xlarge, AWS, TLSv1, PostgreSQL, utf8mb4.
@@ -220,9 +219,8 @@ def _is_ordinary(text: str) -> bool:
     address = _URL_RE.fullmatch(text)
     if address is not None:
         # A webhook carries its key in the path, a link one in the query: every piece must be ordinary.
-        return _LOGIN_WITH_PASSWORD_RE.search(text) is None and all(
-            _is_ordinary(piece) for piece in re.split(r"[/?&=#]+", unquote(address.group(1))) if piece
-        )
+        # That leaves out "user:password@host" too, which is neither a name nor an address.
+        return all(_is_ordinary(piece) for piece in re.split(r"[/?&=#]+", unquote(address.group(1))) if piece)
     text = text[1:] if text[:1] in ("@", "#") else text  # @studio, #deployments
     return all(_PIECE_RE.fullmatch(piece) and not _looks_random(piece, 3.5) for piece in _SEPARATORS_RE.split(text) if piece)
 
