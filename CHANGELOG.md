@@ -12,9 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Projects with existing notes profit at once: the brief of a task includes up to five earlier notes about it (45-70 ms on a base of ten thousand notes), and the agent distills a few of them into rules as it works.
 - `turbo-memory-mcp procedure test | run | approve | list` runs procedures in their own process with limits on time, output and environment; vault secrets are passed by name and masked. External effects need the owner's approval of every version.
 - `turbo-memory-mcp world list | show | rollback | retire | status` lets the owner review and undo what was learned.
+- The world model refuses text that holds a well-known credential or a value from the project's vault, also when it is encoded. While the vault is locked only the first check works.
+- Optional prompt and stop hooks for Claude Code; see `CLIENT_INTEGRATIONS.md`. tqmemory never edits client settings.
 - `jsonschema` is now a direct dependency; it was already installed through the MCP SDK.
 
 ### Changed
+- Clients see eight more tools (37 instead of 29) and longer server instructions. With `TQMEMORY_WORLD_MODEL=0` the tool list is the same as before.
+- Restart every MCP client after the upgrade: they share one background process, and an older one does not know the new tools.
 - `server.py` is split into `mcp_app`, `dispatcher`, `index_sync` and `tools/`; its public names are still importable from `turbo_memory_mcp.server`.
 
 ## [0.36.1] - 2026-11-09

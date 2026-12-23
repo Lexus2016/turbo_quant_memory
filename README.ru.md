@@ -15,7 +15,7 @@
   <a href="https://registry.modelcontextprotocol.io/v0/servers?search=turbo-quant-memory"><img alt="MCP Registry" src="https://img.shields.io/badge/MCP%20Registry-listed-6f42c1.svg"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg">
   <a href="https://github.com/Lexus2016/turbo_quant_memory/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Lexus2016/turbo_quant_memory/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="MCP-инструменты" src="https://img.shields.io/badge/MCP-29%20tools-green.svg">
+  <img alt="MCP-инструменты" src="https://img.shields.io/badge/MCP-37%20tools-green.svg">
   <img alt="Локально" src="https://img.shields.io/badge/data-100%25%20local-success.svg">
 </p>
 
