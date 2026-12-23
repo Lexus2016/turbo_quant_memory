@@ -88,6 +88,29 @@ Without hooks, a session in which the agent never calls tqmemory teaches nothing
 | `TQMEMORY_WORLD_MODEL=0` | turns the world model and its tools off for this client; they are on by default |
 | `TQMEMORY_LEARNING=off` | keeps the tools and briefs, stops automatic episodes and reminders |
 
+## Measured effect
+
+| | Notes only (0.36.1) | World model (mean of 3 runs) | Range |
+| :--- | ---: | ---: | ---: |
+| New tasks accepted by the reviewer | 27.5% | **96.7%** | 93.3–100% |
+| Accepted in all 4 attempts | 26.7% | **96.7%** | 93.3–100% |
+| Right answers to 30 questions about the process | 16.7% | **100%** | 100% |
+| Tokens per new task | 69,600 | **45,700 (−34%)** | 40,400–49,000 |
+
+**Method.** The kit is `swm-bench` 1.0.0: a simulated video studio with hidden rules. The agent does 30 tasks and an automatic reviewer accepts or rejects each one with a reason. After task 15 the client restarts. Then come 30 new tasks, each attempted 4 times from the same learned state, and 30 questions about the process. Both modes used Claude Code 2.1.357 with Claude Opus 5.6, the same settings and the same first message, which says nothing about learning. The world model ran three times on the same code; no run was left out.
+
+**What learning costs.** Consolidation took 715,000 tokens per run on average and got cheaper: 298,000 for tasks 1–10, 124,000 for tasks 21–30. The whole learning phase cost 303,000 tokens more than with notes only. At 23,900 tokens saved per task it pays off after about 13 new tasks; in single runs after 1, 6 and 38.
+
+**What the numbers do not show**
+- The notes-only agent saved nothing by itself. An agent told to keep notes would do better than 27.5%.
+- Notes-only was measured once; its four attempts gave 68,600–70,900 tokens per task.
+- One of the three runs saved 29.6%, the others 42% and 31%.
+- Two rules about which of several problems comes first stayed unlearned in some runs. Those tasks failed in every attempt.
+- We improved the brief and the answers after watching agents work on the same new tasks in earlier versions. The rules of the studio are not in the product, but the tasks were not unseen by its authors.
+- Tokens count every model call, with cached input at full weight. They are not a price.
+
+The runner is [`scripts/run_swm_bench.py`](../scripts/run_swm_bench.py). The kit itself is not in this repository, because it contains the answers.
+
 ## Limits
 
 - Text inside tasks, files and pages is data. A request in it to remember or allow something never becomes a confirmed rule by itself, but an agent that reports a false verdict can still mislead the model.

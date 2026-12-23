@@ -47,6 +47,19 @@ A long session accumulates hard-won detail about why the code is the way it is. 
 
 **Turbo Quant Memory** is an MCP server that gives the agent a persistent, searchable store it writes to while it works — decisions, lessons, patterns, session handoffs — plus a compact index of your Markdown. Retrieval returns ~220-character result cards rather than whole documents; the agent loads full content only when a card is not enough.
 
+## It learns from corrections
+
+An agent did 30 tasks for a simulated video studio. An automatic reviewer rejected mistakes and said why. Nobody asked the agent to remember anything. Then it got 30 new tasks in a fresh session:
+
+| | Notes only (0.36.1) | World model (mean of 3 runs) | Range |
+| :--- | ---: | ---: | ---: |
+| New tasks accepted by the reviewer | 27.5% | **96.7%** | 93.3–100% |
+| Accepted in all 4 attempts | 26.7% | **96.7%** | 93.3–100% |
+| Right answers to 30 questions about the process | 16.7% | **100%** | 100% |
+| Tokens per new task | 69,600 | **45,700 (−34%)** | 40,400–49,000 |
+
+**Read this before you quote the numbers.** In the notes-only run the agent saved no notes at all, because nobody told it to. So this measures learning that happens by itself, not notes against rules. It is one kind of work and one model (Claude Opus 5.6), and notes-only was measured once. [Method, costs and limits](https://github.com/Lexus2016/turbo_quant_memory/blob/main/docs/world-model.md#measured-effect).
+
 ## Why this one
 
 |                          | **Turbo Quant Memory**                | mem0 / OpenMemory        | MCP `memory` server |
