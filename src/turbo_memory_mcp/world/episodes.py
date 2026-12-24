@@ -140,10 +140,14 @@ def observe(
     world: WorldStore, queue: dict[str, dict[str, Any]], episode_id: str,
     *, element_id: str | None, expected: str, actual: str,
 ) -> dict[str, Any]:
-    """Append one observation to an open episode and return it."""
+    """Append one observation to an episode nobody has judged and return it.
+
+    An episode that closed by itself stays closed: a client that runs one
+    process per call ends its session between the calls of one task.
+    """
 
     episode = world.read_episode(episode_id)
-    if episode["status"] != "open":
+    if episode["outcome_source"] is not None:
         raise WorldError(
             ERR_EPISODE_CLOSED, f"episode {episode_id} is closed", "Call start_task for the new task."
         )
@@ -158,6 +162,8 @@ def observe(
         "match": same_result(expected, actual), "at": stamp(),
     }
     episode["observations"].append(observation)
+    if episode["status"] == "closed" and not observation["match"]:
+        episode["learning"] = LEARN_URGENT
     mark_used(episode, element_id)
     episode["last_activity_at"] = stamp()
     world.write_episode(episode)
@@ -192,9 +198,10 @@ def finish(
     Everything is worked out before the first write, so a refusal leaves the
     episode open and the reviewer's words are never lost.
 
-    An episode judged by a person or a check is final. One the agent judged, or
-    one that closed by itself, still accepts a later human or check verdict:
-    people often review a result after the work has stopped.
+    An episode judged by a person or a check is final. One the agent judged still
+    accepts a later human or check verdict: people often review a result after the
+    work has stopped. One that closed by itself has no verdict yet and accepts
+    any, the agent's too.
     """
 
     verdict = str(outcome or "").strip().lower()
@@ -210,7 +217,8 @@ def finish(
             "Quote what the person or the check said. For your own judgement use outcome_source=agent.",
         )
     episode = world.read_episode(episode_id)
-    if episode["status"] == "closed" and (is_trusted(episode) or source not in TRUSTED_SOURCES):
+    judged = episode["outcome_source"] is not None
+    if is_trusted(episode) or (judged and source not in TRUSTED_SOURCES):
         raise WorldError(
             ERR_EPISODE_CLOSED, f"episode {episode_id} is already closed", "Call start_task for the new task."
         )

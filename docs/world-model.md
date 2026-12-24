@@ -14,7 +14,7 @@ The server never calls a language model. The agent proposes changes; the server 
 4. **Consolidation.** After a correction, a failure, a mismatch, or every five tasks, a tqmemory response carries `learning_due`. The agent answers with one `update_world_model` batch.
 5. **Next task.** The next brief already contains the new knowledge. A correction reaches it even if nobody consolidated it.
 
-An episode without calls for 30 minutes is closed as `unknown`. Unfinished learning continues in the next session.
+An episode without calls for 30 minutes, or still open when its client disconnects, is closed as `unknown`. Nobody has judged it, so `record_observation` and `finish_task` still accept it by its `episode_id`, also with the agent's own verdict. A script that starts a new server process for each call therefore passes `episode_id` every time. Unfinished learning continues in the next session.
 
 ## Projects that already have notes
 

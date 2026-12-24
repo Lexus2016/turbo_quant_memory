@@ -335,6 +335,46 @@ def test_the_end_of_a_session_closes_its_own_episodes_only(world: World) -> None
     assert world.store.read_episode(theirs)["status"] == "open"
 
 
+@pytest.mark.parametrize("closed_by", ["session_end", "silence"])
+def test_an_episode_that_closed_by_itself_still_takes_the_agents_work(
+    world: World, monkeypatch: pytest.MonkeyPatch, closed_by: str
+) -> None:
+    rule = world.rule(source="agent")["id"]
+    episode = world("start_task", goal="one process per call")["episode_id"]
+    if closed_by == "session_end":
+        end_session_impl(context=world.context, cwd=world.root, environ=world.env)
+    else:
+        _later(monkeypatch, timedelta(minutes=31))
+    later = world.session("next-process")
+    later("start_task", goal="another task")
+    assert world.store.read_episode(episode)["status"] == "closed"
+
+    nameless = world.session("third-process")("finish_task", outcome="success", outcome_source="agent")
+    assert nameless["status"] == "error"
+    seen = later("record_observation", episode_id=episode, expected="a", actual="b", element_id=rule)
+    assert seen["result"] == "mismatch"
+    assert world.store.read_episode(episode)["status"] == "closed"
+    done = later("finish_task", episode_id=episode, outcome="success", outcome_source="agent")
+    assert done["status"] == "ok" and done["learning_state"] == "urgent"
+    entry = world.store.read_index()[rule]
+    assert (entry["status"], entry["contradictions"]) == ("hypothesis", 1)
+
+    again = later("finish_task", episode_id=episode, outcome="success", outcome_source="agent")
+    assert again["code"] == "episode_closed"
+    observed = later("record_observation", episode_id=episode, expected="a", actual="b")
+    assert observed["code"] == "episode_closed"
+
+
+def test_a_matching_observation_after_the_close_keeps_the_learning_state(world: World) -> None:
+    episode = world("start_task", goal="t")["episode_id"]
+    end_session_impl(context=world.context, cwd=world.root, environ=world.env)
+    later = world.session("next-process")
+    later("record_observation", episode_id=episode, expected="a", actual="b")
+    later("record_observation", episode_id=episode, expected="c", actual="c")
+    stored = world.store.read_episode(episode)
+    assert (stored["learning"], len(stored["observations"])) == ("urgent", 2)
+
+
 def test_unfinished_learning_continues_in_the_next_session(world: World) -> None:
     episode = world.reviewed("use 19:30")
     end_session_impl(context=world.context, cwd=world.root, environ=world.env)
