@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-24
+
 ### Fixed
 - World model: an episode that closed by itself (client disconnected, or 30 minutes without calls) now accepts `record_observation` and the agent's own verdict when the call names its `episode_id`. Before, a client that started one server process per call could not finish its task with `outcome_source=agent`.
 

@@ -1,7 +1,7 @@
 ---
 name: turbo-quant-memory
 description: Install, configure, and operate the Turbo Quant Memory (tqmemory) MCP server. Use for persistent agent memory, project selection, index maintenance, MCP client setup, and tqmemory tools (remember_note, semantic_search, recent_context, link_entities, secrets vault).
-version: 1.0.0
+version: 1.0.1
 ---
 
 # Turbo Quant Memory (tqmemory)
@@ -23,7 +23,7 @@ Check whether tqmemory is already available:
 
 ```bash
 uv tool install turbo-quant-memory
-# or pinned: uv tool install 'turbo-quant-memory==1.0.0'
+# or pinned: uv tool install 'turbo-quant-memory==1.0.1'
 ```
 
 ### 2.2 Install this skill
